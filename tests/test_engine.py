@@ -1,0 +1,269 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+from gnome_auto_scanner.backend import ScanOutcome, ScanStatus
+from gnome_auto_scanner.engine import EngineState
+from tests.conftest import make_engine, write_page
+from tests.fakes import ScriptedBackend
+
+
+def _pdfs(output_dir: Path) -> list[Path]:
+    return sorted(output_dir.glob("scan_*.pdf"))
+
+
+def test_duplex_happy_path_writes_one_pdf(config, clock, xdg, output_dir):
+    backend = ScriptedBackend()
+    backend.queue(ScanOutcome(ScanStatus.SUCCESS))
+    engine = make_engine(config, backend, clock, xdg / "cache")
+    engine.step()
+    assert engine.snapshot().session_count == 1
+    assert engine.snapshot().state == EngineState.WATCHING
+    files = _pdfs(output_dir)
+    assert len(files) == 1
+    assert files[0].stat().st_size > 0
+    assert backend.last_scan_kwargs["duplex"] is True
+    assert backend.last_scan_kwargs["dpi"] == 300
+    assert backend.last_scan_kwargs["mode"] == "color"
+
+
+def test_simplex_happy_path(config, clock, xdg, output_dir):
+    config = config.normalized()
+    engine_config = config
+    backend = ScriptedBackend()
+    backend.queue(ScanOutcome(ScanStatus.SUCCESS))
+    engine = make_engine(engine_config, backend, clock, xdg / "cache")
+    engine.update_config(duplex=False)
+    engine.step()
+    assert backend.last_scan_kwargs["duplex"] is False
+    assert len(_pdfs(output_dir)) == 1
+
+
+def test_feeder_empty_idle_polling(config, clock, xdg, output_dir):
+    backend = ScriptedBackend()
+    engine = make_engine(config, backend, clock, xdg / "cache")
+    engine.step()
+    status = engine.snapshot()
+    assert status.state == EngineState.WATCHING
+    assert status.last_error is None
+    assert status.session_count == 0
+    assert _pdfs(output_dir) == []
+    engine.step()
+    assert backend.scan_calls == 2
+    assert engine.snapshot().state == EngineState.WATCHING
+
+
+def test_jam_then_clear_auto_resumes(config, clock, xdg, output_dir):
+    backend = ScriptedBackend()
+    backend.queue(
+        ScanOutcome(
+            ScanStatus.JAM,
+            message="Document jammed",
+            returncode=1,
+            stderr="scanimage: Document jammed",
+        )
+    )
+    backend.queue(
+        ScanOutcome(
+            ScanStatus.DISCONNECTED,
+            message="Invalid argument",
+            returncode=1,
+            stderr="scanimage: open of device brother5: failed: Invalid argument",
+        )
+    )
+    backend.queue(ScanOutcome(ScanStatus.EMPTY, stderr="Document feeder out of documents"))
+    backend.queue(ScanOutcome(ScanStatus.SUCCESS))
+    engine = make_engine(config, backend, clock, xdg / "cache")
+
+    engine.step()
+    status = engine.snapshot()
+    assert status.state == EngineState.JAM
+    assert status.label == "Jam / Cover Open"
+    assert status.retry_now_available is True
+    assert _pdfs(output_dir) == []
+
+    engine.step()
+    assert engine.snapshot().state == EngineState.JAM
+    assert _pdfs(output_dir) == []
+
+    engine.step()
+    assert engine.snapshot().state == EngineState.WATCHING
+    assert engine.snapshot().last_error is None
+
+    engine.step()
+    assert engine.snapshot().session_count == 1
+    assert engine.snapshot().state == EngineState.WATCHING
+    assert len(_pdfs(output_dir)) == 1
+
+
+def test_jam_retry_now_rescans_immediately(config, clock, xdg, output_dir):
+    backend = ScriptedBackend()
+    backend.queue(ScanOutcome(ScanStatus.JAM, message="Cover is open", stderr="Cover is open"))
+    backend.queue(ScanOutcome(ScanStatus.SUCCESS))
+    engine = make_engine(config, backend, clock, xdg / "cache")
+    engine.step()
+    assert engine.snapshot().state == EngineState.JAM
+    engine.retry_now()
+    engine.step()
+    assert engine.snapshot().state == EngineState.WATCHING
+    assert len(_pdfs(output_dir)) == 1
+
+
+def test_disconnect_then_auto_reconnect(config, clock, xdg, output_dir):
+    backend = ScriptedBackend()
+    backend.connected = False
+    engine = make_engine(config, backend, clock, xdg / "cache")
+    engine.step()
+    assert engine.snapshot().state == EngineState.WAITING
+    backend.connected = True
+    backend.queue(ScanOutcome(ScanStatus.SUCCESS))
+    engine.step()
+    assert engine.snapshot().state == EngineState.WATCHING
+    assert engine.snapshot().session_count == 1
+    assert len(_pdfs(output_dir)) == 1
+
+
+def test_hung_scan_timeout_recovers(config, clock, xdg, output_dir):
+    backend = ScriptedBackend()
+    backend.queue(ScanOutcome(ScanStatus.TIMEOUT, message="scanimage timed out after 5s", stderr="hung"))
+    backend.queue(ScanOutcome(ScanStatus.SUCCESS))
+    engine = make_engine(config, backend, clock, xdg / "cache")
+    engine.step()
+    status = engine.snapshot()
+    assert status.state == EngineState.ERROR
+    assert status.retry_now_available is True
+    assert _pdfs(output_dir) == []
+    engine.retry_now()
+    engine.step()
+    assert engine.snapshot().session_count == 1
+    assert len(_pdfs(output_dir)) == 1
+
+
+def test_transient_error_backoff_and_recovery(config, clock, xdg, output_dir):
+    backend = ScriptedBackend()
+    backend.queue(
+        ScanOutcome(
+            ScanStatus.TRANSIENT,
+            message="usb io error",
+            returncode=1,
+            stderr="Error during device I/O",
+        )
+    )
+    backend.queue(ScanOutcome(ScanStatus.SUCCESS))
+    engine = make_engine(config, backend, clock, xdg / "cache")
+    engine.step()
+    assert engine.snapshot().state == EngineState.ERROR
+    assert engine.snapshot().last_error
+    assert _pdfs(output_dir) == []
+    engine.step()
+    assert engine.snapshot().session_count == 1
+    assert engine.snapshot().state == EngineState.WATCHING
+
+
+def test_corrupt_partial_read_never_writes_pdf(config, clock, xdg, output_dir):
+    backend = ScriptedBackend()
+    backend.queue(ScanOutcome(ScanStatus.CORRUPT, message="corrupt image", stderr="bad png"))
+    engine = make_engine(config, backend, clock, xdg / "cache")
+    engine.step()
+    assert engine.snapshot().state == EngineState.ERROR
+    assert _pdfs(output_dir) == []
+    leftovers = list(output_dir.glob("*"))
+    assert leftovers == []
+
+
+def test_combine_stack_finalize_and_discard(config, clock, xdg, output_dir):
+    backend = ScriptedBackend()
+    backend.queue(ScanOutcome(ScanStatus.SUCCESS))
+    backend.queue(ScanOutcome(ScanStatus.SUCCESS))
+    engine = make_engine(config, backend, clock, xdg / "cache")
+    engine.update_config(combine=True)
+    engine.step()
+    engine.step()
+    assert engine.snapshot().stack_pages == 4
+    assert _pdfs(output_dir) == []
+    engine.request_finalize_stack()
+    engine.step()
+    files = _pdfs(output_dir)
+    assert len(files) == 1
+    assert engine.snapshot().stack_pages == 0
+
+    backend.queue(ScanOutcome(ScanStatus.SUCCESS))
+    engine.step()
+    assert engine.snapshot().stack_pages == 2
+    engine.request_discard_stack()
+    engine.step()
+    assert engine.snapshot().stack_pages == 0
+    assert len(_pdfs(output_dir)) == 1
+
+
+def test_pause_and_scan_once(config, clock, xdg, output_dir):
+    backend = ScriptedBackend()
+    engine = make_engine(config, backend, clock, xdg / "cache")
+    engine.pause()
+    engine.step()
+    assert engine.snapshot().state == EngineState.PAUSED
+    assert backend.scan_calls == 0
+    backend.queue(ScanOutcome(ScanStatus.SUCCESS))
+    engine.scan_once()
+    engine.step()
+    assert engine.snapshot().session_count == 1
+    assert engine.snapshot().state == EngineState.PAUSED
+    assert len(_pdfs(output_dir)) == 1
+
+
+def test_skip_blank_optional(config, clock, xdg, output_dir):
+    backend = ScriptedBackend()
+
+    def blank_success():
+        work_pages = []
+        return ScanOutcome(ScanStatus.SUCCESS, pages=work_pages)
+
+    # ScriptedBackend fills non-blank pages when pages is empty. Queue a custom outcome
+    # after writing blanks in a wrapper.
+    original = backend.scan_sheet
+
+    def scan_blank(**kwargs):
+        work = kwargs["work"]
+        work.mkdir(parents=True, exist_ok=True)
+        pages = [write_page(work / "page-1.png", blank=True), write_page(work / "page-2.png", blank=True)]
+        backend.scan_calls += 1
+        backend.last_scan_kwargs = {
+            "device": kwargs["device"],
+            "duplex": kwargs["duplex"],
+            "dpi": kwargs["dpi"],
+            "mode": kwargs["mode"],
+            "timeout": kwargs["timeout"],
+        }
+        return ScanOutcome(ScanStatus.SUCCESS, pages=pages)
+
+    backend.scan_sheet = scan_blank  # type: ignore[method-assign]
+    engine = make_engine(config, backend, clock, xdg / "cache")
+    engine.update_config(skip_blank=True)
+    engine.step()
+    assert _pdfs(output_dir) == []
+    assert engine.snapshot().session_count == 1
+    del blank_success, original
+
+
+def test_unexpected_backend_exception_does_not_crash(config, clock, xdg):
+    backend = ScriptedBackend()
+    backend.queue(RuntimeError("boom"))
+    engine = make_engine(config, backend, clock, xdg / "cache")
+    engine.step()
+    assert engine.snapshot().state == EngineState.ERROR
+    backend.queue(ScanOutcome(ScanStatus.EMPTY))
+    engine.retry_now()
+    engine.step()
+    assert engine.snapshot().state == EngineState.WATCHING
+
+
+def test_reconnect_click_retries_immediately(config, clock, xdg):
+    backend = ScriptedBackend()
+    backend.connected = False
+    engine = make_engine(config, backend, clock, xdg / "cache")
+    engine.step()
+    assert engine.snapshot().state == EngineState.WAITING
+    backend.connected = True
+    engine.reconnect()
+    engine.step()
+    assert engine.snapshot().scanner_name == "Brother DS-940DW"

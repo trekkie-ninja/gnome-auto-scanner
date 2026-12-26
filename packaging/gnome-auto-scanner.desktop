@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=GNOME Auto Scanner
+Comment=Hands-free continuous scanning for the Brother DS-940DWe
+Exec=gnome-auto-scanner
+Icon=scanner
+Terminal=false
+Categories=Graphics;Scanning;Utility;
+StartupNotify=false
+X-GNOME-Autostart-enabled=true

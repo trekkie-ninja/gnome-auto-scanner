@@ -1,0 +1,178 @@
+from __future__ import annotations
+
+import threading
+from pathlib import Path
+
+from gnome_auto_scanner.backend import CommandResult, SaneBackend, ScanStatus, SubprocessRunner
+from tests.conftest import write_page
+
+
+class FakeRunner:
+    def __init__(self, result: CommandResult, writer=None) -> None:
+        self.result = result
+        self.writer = writer
+        self.calls: list[list[str]] = []
+
+    def run(self, cmd, timeout, cancel_event=None):
+        self.calls.append(cmd)
+        if self.writer:
+            self.writer(cmd)
+        return self.result
+
+
+def test_list_devices_parses_scanimage_output():
+    runner = FakeRunner(
+        CommandResult(
+            0,
+            "device `brother5:bus2;dev1' is a Brother DS-940DW USB scanner\n",
+            "",
+        )
+    )
+    backend = SaneBackend(runner)
+    devices = backend.list_devices(timeout=5)
+    assert devices[0][0].startswith("brother5:")
+    device, desc = backend.detect(None, timeout=5)
+    assert device.startswith("brother5:")
+    assert "DS-940" in desc
+
+
+def test_duplex_happy_path_uses_brother_source(tmp_path: Path):
+    work = tmp_path / "sheet"
+
+    def writer(cmd):
+        work.mkdir(parents=True, exist_ok=True)
+        write_page(work / "page-1.png")
+        write_page(work / "page-2.png")
+
+    runner = FakeRunner(CommandResult(0, "", "Scanning..."), writer=writer)
+    backend = SaneBackend(runner)
+    outcome = backend.scan_sheet(
+        "brother5:bus2;dev1",
+        duplex=True,
+        dpi=300,
+        mode="color",
+        work=work,
+        timeout=10,
+    )
+    assert outcome.status == ScanStatus.SUCCESS
+    assert len(outcome.pages) == 2
+    joined = " ".join(runner.calls[0])
+    assert "--source=Automatic Document Feeder(left aligned,Duplex)" in joined
+    assert "--mode=24bit Color[Fast]" in joined
+    assert "--resolution=300" in joined
+
+
+def test_simplex_happy_path(tmp_path: Path):
+    work = tmp_path / "sheet"
+
+    def writer(cmd):
+        work.mkdir(parents=True, exist_ok=True)
+        write_page(work / "page-1.png")
+
+    runner = FakeRunner(CommandResult(0, "", ""), writer=writer)
+    backend = SaneBackend(runner)
+    outcome = backend.scan_sheet(
+        "brother5:bus2;dev1",
+        duplex=False,
+        dpi=300,
+        mode="gray",
+        work=work,
+        timeout=10,
+    )
+    assert outcome.status == ScanStatus.SUCCESS
+    assert len(outcome.pages) == 1
+    joined = " ".join(runner.calls[0])
+    assert "--source=Automatic Document Feeder(left aligned)" in joined
+    assert "--mode=True Gray" in joined
+
+
+def test_feeder_empty_is_idle(tmp_path: Path):
+    runner = FakeRunner(CommandResult(7, "", "scanimage: Document feeder out of documents"))
+    backend = SaneBackend(runner)
+    outcome = backend.scan_sheet(
+        "brother5:bus2;dev1", True, 300, "color", tmp_path / "sheet", 10
+    )
+    assert outcome.status == ScanStatus.EMPTY
+
+
+def test_jam_is_classified(tmp_path: Path):
+    runner = FakeRunner(CommandResult(1, "", "scanimage: sane_start: Document jammed"))
+    backend = SaneBackend(runner)
+    outcome = backend.scan_sheet(
+        "brother5:bus2;dev1", True, 300, "color", tmp_path / "sheet", 10
+    )
+    assert outcome.status == ScanStatus.JAM
+
+
+def test_cover_open_is_classified(tmp_path: Path):
+    runner = FakeRunner(CommandResult(1, "", "scanimage: Cover is open"))
+    backend = SaneBackend(runner)
+    outcome = backend.scan_sheet(
+        "brother5:bus2;dev1", True, 300, "color", tmp_path / "sheet", 10
+    )
+    assert outcome.status == ScanStatus.JAM
+
+
+def test_disconnect_is_classified(tmp_path: Path):
+    runner = FakeRunner(CommandResult(1, "", "scanimage: open of device brother5: failed: Invalid argument"))
+    backend = SaneBackend(runner)
+    outcome = backend.scan_sheet(
+        "brother5:bus2;dev1", True, 300, "color", tmp_path / "sheet", 10
+    )
+    assert outcome.status == ScanStatus.DISCONNECTED
+
+
+def test_timeout_cleans_partial_pages(tmp_path: Path):
+    work = tmp_path / "sheet"
+
+    def writer(cmd):
+        work.mkdir(parents=True, exist_ok=True)
+        write_page(work / "page-1.png")
+
+    runner = FakeRunner(CommandResult(-9, "", "", timed_out=True), writer=writer)
+    backend = SaneBackend(runner)
+    outcome = backend.scan_sheet("brother5:bus2;dev1", True, 300, "color", work, 1)
+    assert outcome.status == ScanStatus.TIMEOUT
+    assert not work.exists()
+
+
+def test_corrupt_png_is_rejected(tmp_path: Path):
+    work = tmp_path / "sheet"
+
+    def writer(cmd):
+        work.mkdir(parents=True, exist_ok=True)
+        (work / "page-1.png").write_bytes(b"nope")
+
+    runner = FakeRunner(CommandResult(0, "", ""), writer=writer)
+    backend = SaneBackend(runner)
+    outcome = backend.scan_sheet("brother5:bus2;dev1", False, 300, "color", work, 10)
+    assert outcome.status == ScanStatus.CORRUPT
+    assert not work.exists()
+
+
+def test_incomplete_duplex_is_transient(tmp_path: Path):
+    work = tmp_path / "sheet"
+
+    def writer(cmd):
+        work.mkdir(parents=True, exist_ok=True)
+        write_page(work / "page-1.png")
+
+    runner = FakeRunner(CommandResult(1, "", "Error during CMS conversion"), writer=writer)
+    backend = SaneBackend(runner)
+    outcome = backend.scan_sheet("brother5:bus2;dev1", True, 300, "color", work, 10)
+    assert outcome.status == ScanStatus.TRANSIENT
+    assert not work.exists()
+
+
+def test_subprocess_runner_times_out_and_kills_hung_process():
+    runner = SubprocessRunner()
+    result = runner.run(["sleep", "30"], timeout=0.4)
+    assert result.timed_out is True
+
+
+def test_subprocess_runner_honours_cancel():
+    runner = SubprocessRunner()
+    cancel = threading.Event()
+    cancel.set()
+    result = runner.run(["sleep", "30"], timeout=5, cancel_event=cancel)
+    assert result.cancelled is True
