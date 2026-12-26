@@ -1,83 +1,124 @@
-"""GNOME StatusNotifier / AppIndicator tray UI."""
+"""GNOME StatusNotifier / AppIndicator tray UI over session D-Bus."""
 
 from __future__ import annotations
 
+import asyncio
 import os
+import signal
 import subprocess
 from pathlib import Path
 
-import gi
+from dbus_next.aio import MessageBus
+from dbus_next.constants import BusType
 
-gi.require_version("Gtk", "3.0")
-from gi.repository import GLib, Gtk  # noqa: E402
-
+from gnome_auto_scanner.dbusmenu import MENU_OBJECT_PATH, DBusMenu, MenuItem
 from gnome_auto_scanner.engine import EngineState, EngineStatus, ScanEngine
-from gnome_auto_scanner.icons import ensure_icons
+from gnome_auto_scanner.icons import ensure_icons, icon_dir, png_to_sni_pixmap
 from gnome_auto_scanner.logutil import get_logger
 from gnome_auto_scanner.notify import send_notification
 from gnome_auto_scanner.paths import log_file
+from gnome_auto_scanner.sni import (
+    SNI_OBJECT_PATH,
+    WATCHER_NAME,
+    StatusNotifierItem,
+    register_with_watcher,
+)
 
 log = get_logger()
 
 APP_ID = "gnome-auto-scanner"
 
 
-def load_indicator_module():
-    try:
-        gi.require_version("AyatanaAppIndicator3", "0.1")
-        from gi.repository import AyatanaAppIndicator3 as AppIndicator
-
-        return AppIndicator
-    except (ValueError, ImportError):
-        gi.require_version("AppIndicator3", "0.1")
-        from gi.repository import AppIndicator3 as AppIndicator
-
-        return AppIndicator
-
-
 class TrayApp:
     def __init__(self, engine: ScanEngine) -> None:
         self.engine = engine
         self.icons = ensure_icons()
-        self.AppIndicator = load_indicator_module()
-        self.indicator = self.AppIndicator.Indicator.new(
-            APP_ID,
-            str(self.icons[EngineState.WATCHING]),
-            self.AppIndicator.IndicatorCategory.APPLICATION_STATUS,
-        )
-        self.indicator.set_status(self.AppIndicator.IndicatorStatus.ACTIVE)
-        self.indicator.set_title("GNOME Auto Scanner")
+        self.pixmaps = {state: png_to_sni_pixmap(path) for state, path in self.icons.items()}
+        self.item = StatusNotifierItem(app_id=APP_ID, title="GNOME Auto Scanner", menu_path=MENU_OBJECT_PATH)
+        self.menu = DBusMenu()
+        self.bus: MessageBus | None = None
+        self.service_name = f"org.kde.StatusNotifierItem-{os.getpid()}-1"
+        self._stop = asyncio.Event()
         self._last_saved: str | None = None
         self._last_state: EngineState | None = None
         self._last_error: str | None = None
         self._last_icon_state: EngineState | None = None
-        self._updating = False
-        self.menu = Gtk.Menu()
-        self._build_menu()
-        self.indicator.set_menu(self.menu)
+        self._loop: asyncio.AbstractEventLoop | None = None
         engine.add_listener(self._on_status)
-        GLib.timeout_add(750, self._refresh)
-        self._apply_status(engine.snapshot())
+
+    async def run(self) -> None:
+        self._loop = asyncio.get_running_loop()
+        self.bus = await MessageBus(bus_type=BusType.SESSION).connect()
+        self.bus.export(SNI_OBJECT_PATH, self.item)
+        self.bus.export(MENU_OBJECT_PATH, self.menu)
+        await self.bus.request_name(self.service_name)
+        await self._register()
+        await self._watch_watcher()
+        self._apply_status(self.engine.snapshot())
+        refresh = asyncio.create_task(self._refresh_loop())
+        try:
+            await self._stop.wait()
+        finally:
+            refresh.cancel()
+            self.engine.stop()
+            if self.bus is not None:
+                self.bus.disconnect()
+
+    def request_stop(self) -> None:
+        self._stop.set()
+
+    async def _register(self) -> None:
+        assert self.bus is not None
+        try:
+            await register_with_watcher(self.bus, self.service_name)
+            log.info("registered tray icon with StatusNotifierWatcher")
+        except Exception as exc:
+            log.warning("StatusNotifierWatcher unavailable (%s); icon will appear when the host starts", exc)
+
+    async def _watch_watcher(self) -> None:
+        assert self.bus is not None
+        introspection = await self.bus.introspect("org.freedesktop.DBus", "/org/freedesktop/DBus")
+        proxy = self.bus.get_proxy_object("org.freedesktop.DBus", "/org/freedesktop/DBus", introspection)
+        dbus = proxy.get_interface("org.freedesktop.DBus")
+
+        def _owner_changed(name: str, old: str, new: str) -> None:
+            if name == WATCHER_NAME and new:
+                asyncio.create_task(self._register())
+
+        dbus.on_name_owner_changed(_owner_changed)
+
+    async def _refresh_loop(self) -> None:
+        while not self._stop.is_set():
+            self._apply_status(self.engine.snapshot())
+            try:
+                await asyncio.wait_for(self._stop.wait(), timeout=0.75)
+            except TimeoutError:
+                continue
 
     def _on_status(self, status: EngineStatus) -> None:
-        GLib.idle_add(self._apply_status, status)
+        loop = self._loop
+        if loop is None:
+            self._apply_status(status)
+            return
+        loop.call_soon_threadsafe(self._apply_status, status)
 
-    def _refresh(self) -> bool:
-        self._apply_status(self.engine.snapshot())
-        return True
-
-    def _apply_status(self, status: EngineStatus) -> bool:
+    def _apply_status(self, status: EngineStatus) -> None:
         if status.state != self._last_icon_state:
-            icon = self.icons.get(status.state, self.icons[EngineState.WATCHING])
-            self.indicator.set_icon_full(str(icon), status.label)
-            self.indicator.set_title(f"Scanner: {status.label}")
+            icon_path = self.icons.get(status.state, self.icons[EngineState.WATCHING])
+            self.item.set_icon(
+                name=status.state.value,
+                theme_path=str(icon_dir()),
+                pixmap=self.pixmaps.get(status.state, self.pixmaps[EngineState.WATCHING]),
+            )
+            self.item.set_title(f"Scanner: {status.label}")
+            self.item.set_tooltip(f"Scanner: {status.label}", status.scanner_name or "")
             self._last_icon_state = status.state
+            _ = icon_path
         self._maybe_notify(status)
-        self._update_menu(status)
+        self.menu.replace_items(self._menu_items(status))
         self._last_saved = status.last_saved
         self._last_state = status.state
         self._last_error = status.last_error
-        return False
 
     def _maybe_notify(self, status: EngineStatus) -> None:
         if not status.notifications:
@@ -106,166 +147,140 @@ class TrayApp:
         ):
             send_notification("Scanner ready", "Jam or cover-open error cleared; watching resumed")
 
-    def _build_menu(self) -> None:
-        self.summary_item = self._label_item("Starting…")
-        self.error_item = self._label_item("")
-        self.stack_item = self._label_item("")
-        self.menu.append(Gtk.SeparatorMenuItem())
-
-        self.pause_item = self._action_item("Pause Watching", self._toggle_pause)
-        self.scan_once_item = self._action_item("Scan Once", lambda *_: self.engine.scan_once())
-        self.retry_item = self._action_item("Retry Now", lambda *_: self.engine.retry_now())
-        self.menu.append(Gtk.SeparatorMenuItem())
-
-        self.duplex_item = Gtk.RadioMenuItem.new_with_label(None, "Duplex (two-sided)")
-        self.simplex_item = Gtk.RadioMenuItem.new_with_label_from_widget(
-            self.duplex_item, "Simplex (one-sided)"
-        )
-        self.duplex_item.connect("toggled", self._on_duplex, True)
-        self.simplex_item.connect("toggled", self._on_duplex, False)
-        self.menu.append(self.duplex_item)
-        self.menu.append(self.simplex_item)
-
-        self.skip_item = Gtk.CheckMenuItem.new_with_label("Skip blank pages")
-        self.skip_item.connect("toggled", self._on_skip)
-        self.menu.append(self.skip_item)
-
-        self.combine_item = Gtk.CheckMenuItem.new_with_label("Combine stack into one PDF")
-        self.combine_item.connect("toggled", self._on_combine)
-        self.menu.append(self.combine_item)
-        self.finalize_item = self._action_item(
-            "Finalize Combined PDF", lambda *_: self.engine.request_finalize_stack()
-        )
-        self.discard_item = self._action_item(
-            "Discard Stack", lambda *_: self.engine.request_discard_stack()
-        )
-
-        self.color_item = Gtk.RadioMenuItem.new_with_label(None, "Color")
-        self.gray_item = Gtk.RadioMenuItem.new_with_label_from_widget(self.color_item, "Gray")
-        self.color_item.connect("toggled", self._on_mode, "color")
-        self.gray_item.connect("toggled", self._on_mode, "gray")
-        self.menu.append(self.color_item)
-        self.menu.append(self.gray_item)
-
-        self.dpi_items: dict[int, Gtk.RadioMenuItem] = {}
-        dpi_group = None
-        for dpi in (200, 300, 600):
-            if dpi_group is None:
-                item = Gtk.RadioMenuItem.new_with_label(None, f"{dpi} DPI")
-                dpi_group = item
-            else:
-                item = Gtk.RadioMenuItem.new_with_label_from_widget(dpi_group, f"{dpi} DPI")
-            item.connect("toggled", self._on_dpi, dpi)
-            self.dpi_items[dpi] = item
-            self.menu.append(item)
-
-        self.menu.append(Gtk.SeparatorMenuItem())
-        self._action_item("Open Scans Folder", lambda *_: self._open_scans())
-        self._action_item("Reconnect / Rescan Devices", lambda *_: self.engine.reconnect())
-        self._action_item("View Log", lambda *_: self._open_log())
-
-        self.notes_item = Gtk.CheckMenuItem.new_with_label("Desktop notifications")
-        self.notes_item.connect("toggled", self._on_notes)
-        self.menu.append(self.notes_item)
-
-        self.menu.append(Gtk.SeparatorMenuItem())
-        self._action_item("Quit", lambda *_: self._quit())
-        self.menu.show_all()
-        self.error_item.hide()
-        self.stack_item.hide()
-        self.retry_item.hide()
-        self.finalize_item.hide()
-        self.discard_item.hide()
-
-    def _update_menu(self, status: EngineStatus) -> None:
-        self._updating = True
+    def _menu_items(self, status: EngineStatus) -> list[MenuItem]:
         scanner = status.scanner_name or "not detected"
         last = Path(status.last_saved).name if status.last_saved else "none"
-        self.summary_item.set_label(
-            f"{status.label}  ·  {scanner}  ·  {status.session_count} scan(s)  ·  last: {last}"
-        )
+        items = [
+            MenuItem(
+                1,
+                f"{status.label}  ·  {scanner}  ·  {status.session_count} scan(s)  ·  last: {last}",
+                enabled=False,
+            )
+        ]
         if status.last_error and status.state in (EngineState.ERROR, EngineState.WAITING, EngineState.JAM):
-            self.error_item.set_label(f"Last error: {status.last_error}")
-            self.error_item.show()
-        else:
-            self.error_item.hide()
+            items.append(MenuItem(2, f"Last error: {status.last_error}", enabled=False))
         if status.combine or status.stack_pages:
-            self.stack_item.set_label(f"Combine stack: {status.stack_pages} page(s) held")
-            self.stack_item.show()
-            self.finalize_item.show()
-            self.discard_item.show()
-            sensitive = status.stack_pages > 0
-            self.finalize_item.set_sensitive(sensitive)
-            self.discard_item.set_sensitive(sensitive)
-        else:
-            self.stack_item.hide()
-            self.finalize_item.hide()
-            self.discard_item.hide()
+            items.append(MenuItem(3, f"Combine stack: {status.stack_pages} page(s) held", enabled=False))
+        items.append(MenuItem(4, type="separator"))
+        items.append(
+            MenuItem(
+                5,
+                "Resume Watching" if status.paused else "Pause Watching",
+                on_clicked=self._toggle_pause,
+            )
+        )
+        items.append(MenuItem(6, "Scan Once", on_clicked=self.engine.scan_once))
+        items.append(
+            MenuItem(7, "Retry Now", visible=status.retry_now_available, on_clicked=self.engine.retry_now)
+        )
+        items.append(MenuItem(8, type="separator"))
+        items.append(
+            MenuItem(
+                9,
+                "Duplex (two-sided)",
+                toggle_type="radio",
+                toggle_state=1 if status.duplex else 0,
+                on_clicked=lambda: self.engine.update_config(duplex=True),
+            )
+        )
+        items.append(
+            MenuItem(
+                10,
+                "Simplex (one-sided)",
+                toggle_type="radio",
+                toggle_state=0 if status.duplex else 1,
+                on_clicked=lambda: self.engine.update_config(duplex=False),
+            )
+        )
+        items.append(
+            MenuItem(
+                11,
+                "Skip blank pages",
+                toggle_type="checkmark",
+                toggle_state=1 if status.skip_blank else 0,
+                on_clicked=lambda: self.engine.update_config(skip_blank=not self.engine.snapshot().skip_blank),
+            )
+        )
+        items.append(
+            MenuItem(
+                12,
+                "Combine stack into one PDF",
+                toggle_type="checkmark",
+                toggle_state=1 if status.combine else 0,
+                on_clicked=lambda: self.engine.update_config(combine=not self.engine.snapshot().combine),
+            )
+        )
+        show_stack = status.combine or status.stack_pages > 0
+        items.append(
+            MenuItem(
+                13,
+                "Finalize Combined PDF",
+                enabled=status.stack_pages > 0,
+                visible=show_stack,
+                on_clicked=self.engine.request_finalize_stack,
+            )
+        )
+        items.append(
+            MenuItem(
+                14,
+                "Discard Stack",
+                enabled=status.stack_pages > 0,
+                visible=show_stack,
+                on_clicked=self.engine.request_discard_stack,
+            )
+        )
+        items.append(
+            MenuItem(
+                15,
+                "Color",
+                toggle_type="radio",
+                toggle_state=1 if status.mode != "gray" else 0,
+                on_clicked=lambda: self.engine.update_config(mode="color"),
+            )
+        )
+        items.append(
+            MenuItem(
+                16,
+                "Gray",
+                toggle_type="radio",
+                toggle_state=1 if status.mode == "gray" else 0,
+                on_clicked=lambda: self.engine.update_config(mode="gray"),
+            )
+        )
+        for offset, dpi in enumerate((200, 300, 600)):
+            items.append(
+                MenuItem(
+                    17 + offset,
+                    f"{dpi} DPI",
+                    toggle_type="radio",
+                    toggle_state=1 if status.dpi == dpi else 0,
+                    on_clicked=lambda value=dpi: self.engine.update_config(dpi=value),
+                )
+            )
+        items.append(MenuItem(20, type="separator"))
+        items.append(MenuItem(21, "Open Scans Folder", on_clicked=self._open_scans))
+        items.append(MenuItem(22, "Reconnect / Rescan Devices", on_clicked=self.engine.reconnect))
+        items.append(MenuItem(23, "View Log", on_clicked=self._open_log))
+        items.append(
+            MenuItem(
+                24,
+                "Desktop notifications",
+                toggle_type="checkmark",
+                toggle_state=1 if status.notifications else 0,
+                on_clicked=lambda: self.engine.update_config(
+                    notifications=not self.engine.snapshot().notifications
+                ),
+            )
+        )
+        items.append(MenuItem(25, type="separator"))
+        items.append(MenuItem(26, "Quit", on_clicked=self._quit))
+        return items
 
-        self.pause_item.set_label("Resume Watching" if status.paused else "Pause Watching")
-        if status.retry_now_available:
-            self.retry_item.show()
-        else:
-            self.retry_item.hide()
-
-        self.duplex_item.set_active(status.duplex)
-        self.simplex_item.set_active(not status.duplex)
-        self.skip_item.set_active(status.skip_blank)
-        self.combine_item.set_active(status.combine)
-        self.color_item.set_active(status.mode != "gray")
-        self.gray_item.set_active(status.mode == "gray")
-        for dpi, item in self.dpi_items.items():
-            item.set_active(status.dpi == dpi)
-        self.notes_item.set_active(status.notifications)
-        self._updating = False
-
-    def _label_item(self, text: str) -> Gtk.MenuItem:
-        item = Gtk.MenuItem.new_with_label(text)
-        item.set_sensitive(False)
-        self.menu.append(item)
-        return item
-
-    def _action_item(self, text: str, callback) -> Gtk.MenuItem:
-        item = Gtk.MenuItem.new_with_label(text)
-        item.connect("activate", callback)
-        self.menu.append(item)
-        return item
-
-    def _toggle_pause(self, *_args) -> None:
+    def _toggle_pause(self) -> None:
         if self.engine.snapshot().paused:
             self.engine.resume()
         else:
             self.engine.pause()
-
-    def _on_duplex(self, item: Gtk.RadioMenuItem, duplex: bool) -> None:
-        if self._updating or not item.get_active():
-            return
-        self.engine.update_config(duplex=duplex)
-
-    def _on_mode(self, item: Gtk.RadioMenuItem, mode: str) -> None:
-        if self._updating or not item.get_active():
-            return
-        self.engine.update_config(mode=mode)
-
-    def _on_dpi(self, item: Gtk.RadioMenuItem, dpi: int) -> None:
-        if self._updating or not item.get_active():
-            return
-        self.engine.update_config(dpi=dpi)
-
-    def _on_skip(self, item: Gtk.CheckMenuItem) -> None:
-        if self._updating:
-            return
-        self.engine.update_config(skip_blank=item.get_active())
-
-    def _on_combine(self, item: Gtk.CheckMenuItem) -> None:
-        if self._updating:
-            return
-        self.engine.update_config(combine=item.get_active())
-
-    def _on_notes(self, item: Gtk.CheckMenuItem) -> None:
-        if self._updating:
-            return
-        self.engine.update_config(notifications=item.get_active())
 
     def _open_scans(self) -> None:
         path = self.engine.config.output_path()
@@ -280,21 +295,26 @@ class TrayApp:
 
     def _quit(self) -> None:
         log.info("quit requested from tray")
-        self.engine.stop()
-        Gtk.main_quit()
+        self.request_stop()
 
 
 def _xdg_open(path: Path) -> None:
-    opener = "xdg-open"
     try:
-        subprocess.Popen([opener, str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.Popen(["xdg-open", str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except OSError as exc:
         log.error("failed to open %s: %s", path, exc)
 
 
 def run_tray(engine: ScanEngine) -> None:
-    # Keep a reference so the indicator is not garbage-collected.
     tray = TrayApp(engine)
-    os.environ.setdefault("GTK_APP_ID", APP_ID)
-    Gtk.main()
-    tray.engine.stop()
+
+    async def _main() -> None:
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                loop.add_signal_handler(sig, tray.request_stop)
+            except NotImplementedError:
+                pass
+        await tray.run()
+
+    asyncio.run(_main())

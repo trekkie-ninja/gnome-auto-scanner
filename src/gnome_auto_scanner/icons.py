@@ -1,4 +1,4 @@
-"""Generate simple tray icons for each engine state."""
+"""Generate tray icons and convert them to StatusNotifier pixmaps."""
 
 from __future__ import annotations
 
@@ -34,6 +34,19 @@ def ensure_icons() -> dict[EngineState, Path]:
             _draw_icon(path, color, state)
         icons[state] = path
     return icons
+
+
+def png_to_sni_pixmap(path: Path) -> list:
+    """Return SNI IconPixmap data: ARGB32 in network (big-endian) byte order."""
+    with Image.open(path) as image:
+        rgba = image.convert("RGBA")
+        width, height = rgba.size
+        raw = rgba.tobytes()
+    argb = bytearray(len(raw))
+    for index in range(0, len(raw), 4):
+        red, green, blue, alpha = raw[index : index + 4]
+        argb[index : index + 4] = bytes((alpha, red, green, blue))
+    return [[width, height, bytes(argb)]]
 
 
 def _draw_icon(path: Path, color: tuple[int, int, int, int], state: EngineState) -> None:

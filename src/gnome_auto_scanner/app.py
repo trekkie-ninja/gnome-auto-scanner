@@ -7,12 +7,12 @@ import signal
 import sys
 from pathlib import Path
 
-from gnome_auto_scanner.backend import SaneBackend
 from gnome_auto_scanner.config import ensure_config, load_config
 from gnome_auto_scanner.engine import ScanEngine
 from gnome_auto_scanner.logutil import setup_logging
 from gnome_auto_scanner.paths import cache_dir, config_file, log_file
-from gnome_auto_scanner.simulate import SimulatedBackend
+from gnome_auto_scanner.registry import list_backend_names, select_backend
+from gnome_auto_scanner.sane import ScanError
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -34,7 +34,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="With --simulate, automatically feed sheets after a few empty polls.",
     )
-    parser.add_argument("--list", action="store_true", help="List SANE devices and exit.")
+    parser.add_argument("--list", action="store_true", help="List scanner devices and exit.")
+    parser.add_argument(
+        "--list-backends",
+        action="store_true",
+        help="List discovered scanner backend plugins and exit.",
+    )
+    parser.add_argument(
+        "--backend",
+        help='Scanner backend plugin name, or "auto" (default: value from config.toml).',
+    )
     parser.add_argument("--config", type=Path, help="Override the config.toml path.")
     parser.add_argument("--once", action="store_true", help="Scan one sheet and exit (headless).")
     return parser.parse_args(argv)
@@ -54,10 +63,23 @@ def main(argv: list[str] | None = None) -> int:
         config = load_config(config_path)
     cache_dir().mkdir(parents=True, exist_ok=True)
 
-    if args.simulate:
-        backend = SimulatedBackend(auto_feed=True, empty_polls_before_feed=8)
-    else:
-        backend = SaneBackend()
+    if args.list_backends:
+        for name in list_backend_names():
+            print(name)
+        return 0
+
+    requested = args.backend or config.backend
+    try:
+        backend = select_backend(
+            requested,
+            simulate=args.simulate,
+            auto_feed=True,
+            empty_polls_before_feed=8,
+        )
+    except ScanError as exc:
+        print(f"gnome-auto-scanner: {exc}", file=sys.stderr)
+        return 2
+    log.info("using scanner backend %s", getattr(backend, "name", requested))
 
     if args.list:
         try:
@@ -87,17 +109,6 @@ def main(argv: list[str] | None = None) -> int:
         log.error("Tray UI unavailable (%s); falling back to headless mode", exc)
         return _run_headless(engine)
 
-    def _stop(signum, frame):
-        engine.stop()
-        try:
-            from gi.repository import Gtk
-
-            Gtk.main_quit()
-        except Exception:
-            pass
-
-    signal.signal(signal.SIGINT, _stop)
-    signal.signal(signal.SIGTERM, _stop)
     engine.start()
     try:
         run_tray(engine)

@@ -11,6 +11,7 @@ requires-python = ">=3.11"
 license = "MIT"
 authors = [{ name = "Max Christy" }]
 dependencies = [
+  "dbus-next>=0.2.3",
   "img2pdf",
   "Pillow",
 ]
@@ -20,6 +21,10 @@ dev = ["pytest"]
 
 [project.scripts]
 gnome-auto-scanner = "gnome_auto_scanner.app:main"
+
+[project.entry-points."gnome_auto_scanner.backends"]
+sane = "gnome_auto_scanner.backend:SaneBackend"
+simulate = "gnome_auto_scanner.simulate:SimulatedBackend"
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -31,3 +36,6 @@ gnome_auto_scanner = ["data/*"]
 testpaths = ["tests"]
 pythonpath = ["src", "."]
 addopts = "-q"
+
+[dependency-groups]
+dev = ["pytest"]
