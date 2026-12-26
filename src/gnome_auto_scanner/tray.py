@@ -11,12 +11,15 @@ from pathlib import Path
 from dbus_next.aio import MessageBus
 from dbus_next.constants import BusType
 
+from gnome_auto_scanner.dbus_hardening import harden_dbus_next_writer
 from gnome_auto_scanner.dbusmenu import MENU_OBJECT_PATH, DBusMenu, MenuItem
 from gnome_auto_scanner.engine import EngineState, EngineStatus, ScanEngine
 from gnome_auto_scanner.icons import ensure_icons, icon_dir, png_to_sni_pixmap
 from gnome_auto_scanner.logutil import get_logger
 from gnome_auto_scanner.notify import send_notification
 from gnome_auto_scanner.paths import log_file
+from gnome_auto_scanner.preferences import PreferencesServer
+from gnome_auto_scanner.registry import select_backend
 from gnome_auto_scanner.sni import (
     SNI_OBJECT_PATH,
     WATCHER_NAME,
@@ -30,8 +33,10 @@ APP_ID = "gnome-auto-scanner"
 
 
 class TrayApp:
-    def __init__(self, engine: ScanEngine) -> None:
+    def __init__(self, engine: ScanEngine, config_path: Path | None = None) -> None:
         self.engine = engine
+        self.config_path = config_path
+        self.prefs: PreferencesServer | None = None
         self.icons = ensure_icons()
         self.pixmaps = {state: png_to_sni_pixmap(path) for state, path in self.icons.items()}
         self.item = StatusNotifierItem(app_id=APP_ID, title="GNOME Auto Scanner", menu_path=MENU_OBJECT_PATH)
@@ -45,9 +50,12 @@ class TrayApp:
         self._last_icon_state: EngineState | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         engine.add_listener(self._on_status)
+        self.item.set_activate(self._on_activate)
+        self.item.set_item_is_menu(not engine.config.click_to_scan)
 
     async def run(self) -> None:
         self._loop = asyncio.get_running_loop()
+        harden_dbus_next_writer()
         self.bus = await MessageBus(bus_type=BusType.SESSION).connect()
         self.bus.export(SNI_OBJECT_PATH, self.item)
         self.bus.export(MENU_OBJECT_PATH, self.menu)
@@ -55,11 +63,19 @@ class TrayApp:
         await self._register()
         await self._watch_watcher()
         self._apply_status(self.engine.snapshot())
+        self.prefs = PreferencesServer(
+            get_config=lambda: self.engine.config,
+            on_save=self._on_preferences_saved,
+            config_path=self.config_path or self.engine.config_path,
+        )
+        self.prefs.start()
         refresh = asyncio.create_task(self._refresh_loop())
         try:
             await self._stop.wait()
         finally:
             refresh.cancel()
+            if self.prefs is not None:
+                self.prefs.stop()
             self.engine.stop()
             if self.bus is not None:
                 self.bus.disconnect()
@@ -103,6 +119,12 @@ class TrayApp:
         loop.call_soon_threadsafe(self._apply_status, status)
 
     def _apply_status(self, status: EngineStatus) -> None:
+        try:
+            self._apply_status_unsafe(status)
+        except Exception:
+            log.exception("failed to update tray status")
+
+    def _apply_status_unsafe(self, status: EngineStatus) -> None:
         if status.state != self._last_icon_state:
             icon_path = self.icons.get(status.state, self.icons[EngineState.WATCHING])
             self.item.set_icon(
@@ -115,6 +137,7 @@ class TrayApp:
             self._last_icon_state = status.state
             _ = icon_path
         self._maybe_notify(status)
+        self.item.set_item_is_menu(not self.engine.config.click_to_scan)
         self.menu.replace_items(self._menu_items(status))
         self._last_saved = status.last_saved
         self._last_state = status.state
@@ -273,8 +296,43 @@ class TrayApp:
             )
         )
         items.append(MenuItem(25, type="separator"))
+        items.append(MenuItem(27, "Preferences…", on_clicked=self._open_preferences))
         items.append(MenuItem(26, "Quit", on_clicked=self._quit))
         return items
+
+    def _on_activate(self) -> None:
+        if not self.engine.config.click_to_scan:
+            return
+        result = self.engine.request_click_scan()
+        if result == "paused":
+            send_notification("Scanner paused", "Resume watching before scanning from the tray icon")
+        elif result == "busy":
+            send_notification("Scan already running", "Wait for the current sheet to finish")
+
+    def _on_preferences_saved(self, config):
+        previous = self.engine.config.backend
+        saved = self.engine.reload_config(config)
+        if saved.backend != previous:
+            try:
+                self.engine.backend = select_backend(saved.backend)
+            except Exception as exc:
+                log.error("failed to switch backend to %s: %s", saved.backend, exc)
+        loop = self._loop
+        if loop is not None:
+            loop.call_soon_threadsafe(self._apply_saved_ui, saved)
+        else:
+            self._apply_saved_ui(saved)
+        return saved
+
+    def _apply_saved_ui(self, saved) -> None:
+        self.item.set_item_is_menu(not saved.click_to_scan)
+        self._apply_status(self.engine.snapshot())
+
+    def _open_preferences(self) -> None:
+        if self.prefs is None or not self.prefs.url:
+            log.error("preferences server is not running")
+            return
+        _xdg_open_url(self.prefs.url)
 
     def _toggle_pause(self) -> None:
         if self.engine.snapshot().paused:
@@ -299,14 +357,23 @@ class TrayApp:
 
 
 def _xdg_open(path: Path) -> None:
+    _xdg_open_url(str(path))
+
+
+def _xdg_open_url(url: str) -> None:
     try:
-        subprocess.Popen(["xdg-open", str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    except OSError as exc:
-        log.error("failed to open %s: %s", path, exc)
+        subprocess.Popen(["xdg-open", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError:
+        try:
+            import webbrowser
+
+            webbrowser.open(url)
+        except Exception as exc:
+            log.error("failed to open %s: %s", url, exc)
 
 
-def run_tray(engine: ScanEngine) -> None:
-    tray = TrayApp(engine)
+def run_tray(engine: ScanEngine, config_path: Path | None = None) -> None:
+    tray = TrayApp(engine, config_path=config_path)
 
     async def _main() -> None:
         loop = asyncio.get_running_loop()

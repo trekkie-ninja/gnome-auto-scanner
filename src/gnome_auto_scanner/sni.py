@@ -25,6 +25,7 @@ class StatusNotifierItem(ServiceInterface):
         self._tooltip_title = title
         self._tooltip_text = ""
         self._status = "Active"
+        self._item_is_menu = True
         self._on_activate: Callable[[], None] | None = None
 
     @dbus_property(access=PropertyAccess.READ)
@@ -98,8 +99,7 @@ class StatusNotifierItem(ServiceInterface):
 
     @dbus_property(access=PropertyAccess.READ)
     def ItemIsMenu(self) -> "b":
-        # Left-click opens the menu, which is what GNOME AppIndicator expects.
-        return True
+        return self._item_is_menu
 
     @dbus_property(access=PropertyAccess.READ)
     def Menu(self) -> "o":
@@ -164,6 +164,13 @@ class StatusNotifierItem(ServiceInterface):
 
     def set_activate(self, callback: Callable[[], None] | None) -> None:
         self._on_activate = callback
+
+    def set_item_is_menu(self, item_is_menu: bool) -> None:
+        value = bool(item_is_menu)
+        if value == self._item_is_menu:
+            return
+        self._item_is_menu = value
+        self.emit_properties_changed({"ItemIsMenu": value})
 
 
 async def register_with_watcher(bus, service_name: str) -> None:

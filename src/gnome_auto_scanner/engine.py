@@ -104,7 +104,9 @@ class ScanEngine:
         self._scanner_name: str | None = None
         self._device: str | None = None
         self._session_count = 0
+        self._file_seq = 0
         self._last_saved: str | None = None
+        self._click_notice: str | None = None
         self._last_error: str | None = None
         self._retry_count = 0
         self._next_attempt = 0.0
@@ -273,6 +275,44 @@ class ScanEngine:
         self._wake.set()
         log.info("scan once requested")
 
+    def request_click_scan(self) -> str:
+        """Wake the loop for an immediate feed/scan from a tray left-click."""
+        with self._lock:
+            if self._paused:
+                self._click_notice = "paused"
+                log.info("click-to-scan ignored; watching is paused")
+                return "paused"
+            if self._state == EngineState.SCANNING:
+                self._click_notice = "busy"
+                log.info("click-to-scan ignored; a scan is already running")
+                return "busy"
+            self._scan_once = True
+            self._retry_now = True
+            self._reconnect_now = True
+            self._next_attempt = 0.0
+            self._click_notice = "requested"
+        self._wake.set()
+        log.info("click-to-scan requested")
+        return "requested"
+
+    def reload_config(self, config: AppConfig) -> AppConfig:
+        with self._lock:
+            previous_backend = self.config.backend
+            self.config = config.normalized()
+            self._paused = bool(self.config.paused)
+        self._persist_config()
+        self._wake.set()
+        self._emit()
+        log.info(
+            "config reloaded backend=%s click_to_scan=%s pattern=%s",
+            self.config.backend,
+            self.config.click_to_scan,
+            self.config.filename_pattern,
+        )
+        if previous_backend != self.config.backend:
+            log.info("backend changed from %s to %s", previous_backend, self.config.backend)
+        return self.config
+
     def retry_now(self) -> None:
         with self._lock:
             self._retry_now = True
@@ -321,7 +361,7 @@ class ScanEngine:
         if not pages:
             log.info("finalize requested with an empty stack")
             return None
-        dest = planned_name(self.config.output_path())
+        dest = self._next_pdf_path()
         saved = images_to_pdf(pages, dest, work_dir=self.cache)
         with self._lock:
             self._stack.clear()
@@ -435,7 +475,7 @@ class ScanEngine:
         if self.config.combine:
             self._hold_sheet(kept)
             return
-        dest = planned_name(self.config.output_path())
+        dest = self._next_pdf_path()
         saved = images_to_pdf(kept, dest, work_dir=self.cache)
         with self._lock:
             self._session_count += 1
@@ -575,6 +615,15 @@ class ScanEngine:
             if self._wake.wait(timeout=min(0.1, remaining)):
                 self._wake.clear()
                 return
+
+    def _next_pdf_path(self) -> Path:
+        with self._lock:
+            self._file_seq += 1
+            seq = self._file_seq
+            pattern = self.config.filename_pattern
+            outdir = self.config.output_path()
+        outdir.mkdir(parents=True, exist_ok=True)
+        return planned_name(outdir, pattern=pattern, seq=seq)
 
     def _persist_config(self) -> None:
         if not self._persist:

@@ -76,13 +76,28 @@ Menu actions:
 - Retry Now (after a recoverable error)
 - View Log
 - Desktop notifications toggle
+- Preferences…
 - Quit
+
+Left-clicking the tray icon scans immediately by default. Right-click still opens the menu. Turn that off in Preferences or with `click_to_scan = false`.
 
 Empty-feeder polling stays quiet. Notifications fire for saved scans, disconnects, reconnects, jam/cover-open, and errors. A jam or cover-open condition produces a single desktop notification, not a stream of repeats while you clear the feeder.
 
+## Preferences
+
+Choose **Preferences…** in the tray menu. The app starts a local page on `127.0.0.1` and opens it in your browser. Saving validates the form, writes `config.toml`, and hot-reloads the running scanner.
+
+Primary settings:
+
+- Default storage location (`~` is expanded; the folder is created on save if needed)
+- Filename pattern, with a live preview
+- Left-click tray icon to scan
+
+The filename pattern supports `{timestamp}`, `{date}`, `{time}`, `{seq}`, and strftime tokens such as `%Y%m%d`. Names are sanitized, always end in `.pdf`, and never overwrite an existing file.
+
 ## Configuration
 
-Settings live in `~/.config/gnome-auto-scanner/config.toml` and are updated from the tray.
+Settings live in `~/.config/gnome-auto-scanner/config.toml` and are updated from the tray or Preferences page.
 
 ```toml
 [scan]
@@ -94,6 +109,7 @@ combine = false
 output_dir = "~/Nextcloud/scans"
 device = ""
 backend = "auto"
+filename_pattern = "scan_{timestamp}"
 poll_interval = 1.5
 sheet_timeout = 120.0
 list_timeout = 20.0
@@ -105,6 +121,7 @@ blank_coverage = 0.004
 [ui]
 notifications = true
 paused = false
+click_to_scan = true
 ```
 
 Logs rotate at `~/.local/state/gnome-auto-scanner/scanner.log` and also go to stderr for journald.

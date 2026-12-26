@@ -111,7 +111,7 @@ def main(argv: list[str] | None = None) -> int:
 
     engine.start()
     try:
-        run_tray(engine)
+        run_tray(engine, config_path=config_path)
     finally:
         engine.stop()
     return 0

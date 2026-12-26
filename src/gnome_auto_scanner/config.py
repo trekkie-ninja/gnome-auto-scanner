@@ -7,6 +7,7 @@ from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
+from gnome_auto_scanner.filename import DEFAULT_FILENAME_PATTERN, FilenamePatternError, validate_pattern
 from gnome_auto_scanner.paths import config_dir, config_file, default_output_dir
 
 ALLOWED_DPI = (200, 300, 600)
@@ -27,6 +28,8 @@ class AppConfig:
     output_dir: str = field(default_factory=lambda: str(default_output_dir()))
     device: str = ""
     backend: str = "auto"
+    filename_pattern: str = "scan_{timestamp}"
+    click_to_scan: bool = True
     poll_interval: float = 1.5
     sheet_timeout: float = 120.0
     list_timeout: float = 20.0
@@ -56,15 +59,23 @@ class AppConfig:
         backoff_max = max(1.0, float(self.retry_backoff_max))
         retries = max(1, int(self.max_retries))
         coverage = min(0.2, max(0.0001, float(self.blank_coverage)))
+        pattern = str(self.filename_pattern or DEFAULT_FILENAME_PATTERN).strip() or DEFAULT_FILENAME_PATTERN
+        try:
+            pattern = validate_pattern(pattern)
+        except FilenamePatternError:
+            pattern = DEFAULT_FILENAME_PATTERN
+        output = str(self.output_dir or default_output_dir()).strip() or str(default_output_dir())
         return AppConfig(
             duplex=bool(self.duplex),
             dpi=dpi,
             mode=mode,
             skip_blank=bool(self.skip_blank),
             combine=bool(self.combine),
-            output_dir=str(_expand(self.output_dir or default_output_dir())),
+            output_dir=output,
             device=str(self.device or "").strip(),
             backend=str(self.backend or "auto").strip().lower() or "auto",
+            filename_pattern=pattern,
+            click_to_scan=bool(self.click_to_scan),
             poll_interval=poll,
             sheet_timeout=timeout,
             list_timeout=list_timeout,
@@ -80,6 +91,7 @@ class AppConfig:
         cfg = self.normalized()
         lines = [
             "# gnome-auto-scanner configuration",
+            "# Preferences can also be edited from the tray menu.",
             "",
             "[scan]",
             f"duplex = {_toml_bool(cfg.duplex)}",
@@ -90,6 +102,8 @@ class AppConfig:
             f'output_dir = "{_escape(cfg.output_dir)}"',
             f'device = "{_escape(cfg.device)}"',
             f'backend = "{_escape(cfg.backend)}"',
+            "# Filename placeholders: {timestamp}, {date}, {time}, {seq}, or strftime tokens.",
+            f'filename_pattern = "{_escape(cfg.filename_pattern)}"',
             f"poll_interval = {cfg.poll_interval}",
             f"sheet_timeout = {cfg.sheet_timeout}",
             f"list_timeout = {cfg.list_timeout}",
@@ -101,6 +115,8 @@ class AppConfig:
             "[ui]",
             f"notifications = {_toml_bool(cfg.notifications)}",
             f"paused = {_toml_bool(cfg.paused)}",
+            "# Left-click the tray icon to scan immediately. Right-click still opens the menu.",
+            f"click_to_scan = {_toml_bool(cfg.click_to_scan)}",
             "",
         ]
         return "\n".join(lines)

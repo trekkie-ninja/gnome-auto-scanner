@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 
 from gnome_auto_scanner.logutil import get_logger
 
@@ -42,12 +43,19 @@ async def send_notification_async(title: str, body: str, *, enabled: bool = True
 def send_notification(title: str, body: str, *, enabled: bool = True) -> None:
     if not enabled:
         return
+    # Use a private event loop on a worker thread. Sharing the tray asyncio
+    # loop with a second dbus-next MessageBus can stall StatusNotifier replies.
+    thread = threading.Thread(
+        target=_send_in_thread,
+        args=(title, body),
+        name="scanner-notify",
+        daemon=True,
+    )
+    thread.start()
+
+
+def _send_in_thread(title: str, body: str) -> None:
     try:
-        loop = asyncio.get_running_loop()
-    except RuntimeError:
-        try:
-            asyncio.run(send_notification_async(title, body, enabled=enabled))
-        except Exception as exc:
-            log.info("notification: %s — %s (%s)", title, body, exc)
-        return
-    loop.create_task(send_notification_async(title, body, enabled=enabled))
+        asyncio.run(send_notification_async(title, body, enabled=True))
+    except Exception as exc:
+        log.info("notification: %s — %s (%s)", title, body, exc)

@@ -43,9 +43,22 @@ def validate_image(path: Path) -> None:
         raise ScanError(f"Scan produced a corrupt image {path.name}: {exc}") from exc
 
 
-def planned_name(outdir: Path, stamp: str | None = None) -> Path:
-    stamp = stamp or datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-    return outdir / f"scan_{stamp}.pdf"
+def planned_name(
+    outdir: Path,
+    stamp: str | None = None,
+    *,
+    pattern: str | None = None,
+    seq: int = 1,
+    now: datetime | None = None,
+) -> Path:
+    from gnome_auto_scanner.filename import DEFAULT_FILENAME_PATTERN, render_filename
+
+    if pattern:
+        return outdir / render_filename(pattern, seq=seq, now=now)
+    stamp = stamp or (now or datetime.now()).strftime("%Y-%m-%d_%H-%M-%S")
+    if stamp:
+        return outdir / render_filename(f"scan_{stamp}", seq=seq, now=now)
+    return outdir / render_filename(DEFAULT_FILENAME_PATTERN, seq=seq, now=now)
 
 
 def images_to_pdf(images: list[Path], dest: Path, work_dir: Path | None = None) -> Path:

@@ -14,6 +14,8 @@ def test_defaults_match_user_preferences():
     assert cfg.combine is False
     assert cfg.output_dir.endswith("Nextcloud/scans")
     assert cfg.backend == "auto"
+    assert cfg.filename_pattern == "scan_{timestamp}"
+    assert cfg.click_to_scan is True
 
 
 def test_config_round_trip(tmp_path: Path):
@@ -42,6 +44,7 @@ def test_config_round_trip(tmp_path: Path):
     assert loaded.sheet_timeout == 90
     assert Path(loaded.output_dir) == tmp_path / "out"
     assert loaded.backend == "sane"
+    assert loaded.click_to_scan is True
 
 
 def test_invalid_dpi_and_mode_are_normalized(tmp_path: Path):
