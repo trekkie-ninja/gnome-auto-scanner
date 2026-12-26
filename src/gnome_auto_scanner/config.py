@@ -26,6 +26,7 @@ class AppConfig:
     combine: bool = False
     output_dir: str = field(default_factory=lambda: str(default_output_dir()))
     device: str = ""
+    backend: str = "auto"
     poll_interval: float = 1.5
     sheet_timeout: float = 120.0
     list_timeout: float = 20.0
@@ -63,6 +64,7 @@ class AppConfig:
             combine=bool(self.combine),
             output_dir=str(_expand(self.output_dir or default_output_dir())),
             device=str(self.device or "").strip(),
+            backend=str(self.backend or "auto").strip().lower() or "auto",
             poll_interval=poll,
             sheet_timeout=timeout,
             list_timeout=list_timeout,
@@ -87,6 +89,7 @@ class AppConfig:
             f"combine = {_toml_bool(cfg.combine)}",
             f'output_dir = "{_escape(cfg.output_dir)}"',
             f'device = "{_escape(cfg.device)}"',
+            f'backend = "{_escape(cfg.backend)}"',
             f"poll_interval = {cfg.poll_interval}",
             f"sheet_timeout = {cfg.sheet_timeout}",
             f"list_timeout = {cfg.list_timeout}",

@@ -170,6 +170,10 @@ class SubprocessRunner:
 
 
 class ScanBackend(Protocol):
+    name: str
+
+    def available(self) -> bool: ...
+
     def list_devices(
         self,
         timeout: float,
@@ -196,8 +200,17 @@ class ScanBackend(Protocol):
 
 
 class SaneBackend:
+    """SANE/`scanimage` backend, including Brother DS-940DWe brother5/airscan support."""
+
+    name = "sane"
+
     def __init__(self, runner: CommandRunner | None = None) -> None:
         self.runner = runner or SubprocessRunner()
+
+    def available(self) -> bool:
+        from shutil import which
+
+        return which("scanimage") is not None
 
     def list_devices(
         self,

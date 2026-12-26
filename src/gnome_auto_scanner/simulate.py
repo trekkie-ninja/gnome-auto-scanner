@@ -14,6 +14,8 @@ from gnome_auto_scanner.sane import ScanError
 class SimulatedBackend:
     """Pretend a DS-940DWe is attached and optionally feed synthetic sheets."""
 
+    name = "simulate"
+
     def __init__(
         self,
         *,
@@ -30,6 +32,9 @@ class SimulatedBackend:
         self.description = "Brother DS-940DW (simulated)"
         self.scan_calls = 0
         self.list_calls = 0
+
+    def available(self) -> bool:
+        return True
 
     def feed(self, sheets: int = 1) -> None:
         self._pending_sheets += max(0, sheets)

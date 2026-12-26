@@ -13,6 +13,7 @@ def test_defaults_match_user_preferences():
     assert cfg.skip_blank is False
     assert cfg.combine is False
     assert cfg.output_dir.endswith("Nextcloud/scans")
+    assert cfg.backend == "auto"
 
 
 def test_config_round_trip(tmp_path: Path):
@@ -27,6 +28,7 @@ def test_config_round_trip(tmp_path: Path):
         notifications=False,
         paused=True,
         sheet_timeout=90,
+        backend="sane",
     )
     save_config(original, path)
     loaded = load_config(path)
@@ -39,6 +41,7 @@ def test_config_round_trip(tmp_path: Path):
     assert loaded.paused is True
     assert loaded.sheet_timeout == 90
     assert Path(loaded.output_dir) == tmp_path / "out"
+    assert loaded.backend == "sane"
 
 
 def test_invalid_dpi_and_mode_are_normalized(tmp_path: Path):

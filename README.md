@@ -2,7 +2,7 @@
 
 GNOME system tray app and background service for hands-free continuous scanning on a Brother DS-940DWe.
 
-It watches the sheet-fed scanner, writes one timestamped PDF per sheet into `~/Nextcloud/scans/`, and recovers from empty feeders, sleep/unplug, hung `scanimage` processes, and transient SANE/USB errors without needing a terminal restart.
+It watches the sheet-fed scanner, writes one timestamped PDF per sheet into `~/Nextcloud/scans/`, and recovers from empty feeders, sleep/unplug, hung `scanimage` processes, paper jams, cover-open errors, and transient SANE/USB errors without needing a terminal restart.
 
 ## Defaults
 
@@ -17,13 +17,13 @@ The SANE quirks from the original `ds-scan` CLI are preserved: prefer `brother5:
 
 ## Ubuntu install
 
-```bash
-sudo apt update
-sudo apt install sane-utils python3-gi python3-gi-cairo python3-pil python3-img2pdf \
-  python3-venv gir1.2-gtk-3.0 gir1.2-ayatanaappindicator3-0.1 libnotify-bin
-```
+This app installs with [uv](https://docs.astral.sh/uv/). Python libraries come from PyPI wheels (`dbus-next`, `Pillow`, `img2pdf`). The tray icon and desktop notifications speak StatusNotifierItem, DBusMenu, and `org.freedesktop.Notifications` directly on the session bus, so **no** `python3-gi`, GTK, GIR, Ayatana, `python3-pil`, `python3-img2pdf`, `libnotify-bin`, or `python3-venv` packages are required.
 
-GNOME needs the AppIndicators extension (Ubuntu ships `gnome-shell-extension-appindicator`). Then:
+You need:
+
+- `uv`
+- `scanimage` from the SANE / Brother `brscan5` setup you already use
+- GNOME AppIndicators / StatusNotifier support (Ubuntu ships `gnome-shell-extension-appindicator`)
 
 ```bash
 git clone <this-repo>
@@ -32,9 +32,15 @@ chmod +x install.sh uninstall.sh
 ./install.sh
 ```
 
-`install.sh` creates a user virtualenv with system site packages (so PyGObject stays available), installs the tray app, writes a default config, and enables XDG autostart.
+`install.sh` runs `uv tool install`, writes a default config, and enables XDG autostart.
 
-Start it immediately:
+From a checkout you can also run:
+
+```bash
+uv run gnome-auto-scanner
+```
+
+Start the installed tool with:
 
 ```bash
 ~/.local/bin/gnome-auto-scanner
@@ -87,6 +93,7 @@ skip_blank = false
 combine = false
 output_dir = "~/Nextcloud/scans"
 device = ""
+backend = "auto"
 poll_interval = 1.5
 sheet_timeout = 120.0
 list_timeout = 20.0
@@ -115,27 +122,71 @@ Logs rotate at `~/.local/state/gnome-auto-scanner/scanner.log` and also go to st
 ## Development
 
 ```bash
-python3 -m pip install -e ".[dev]"
-pytest
+uv sync --extra dev
+uv run pytest
 ```
 
 Headless engine (no tray):
 
 ```bash
-gnome-auto-scanner --headless
+uv run gnome-auto-scanner --headless
 ```
 
 Simulated scanner for UI work without hardware:
 
 ```bash
-gnome-auto-scanner --simulate
+uv run gnome-auto-scanner --simulate
 ```
 
 List devices:
 
 ```bash
-gnome-auto-scanner --list
+uv run gnome-auto-scanner --list
 ```
+
+## Scanner backend plugins
+
+Scanning is isolated behind a backend plugin interface. The engine talks only to `list_devices`, `detect`, and `scan_sheet`, so a future eSCL/AirScan client, vendor CLI, or other SANE wrapper can be added without changing the tray or recovery loop.
+
+Built-in plugins:
+
+- `sane` — default. Uses `scanimage`, prefers Brother `brother5:` over `airscan:`, and classifies empty feeder, jam/cover-open, disconnect, timeout, and transient errors.
+- `simulate` — synthetic DS-940DWe for UI work without hardware.
+
+Select a backend in `~/.config/gnome-auto-scanner/config.toml`:
+
+```toml
+[scan]
+backend = "auto"   # or "sane", "simulate", or a third-party plugin name
+```
+
+`auto` prefers `sane` when `scanimage` is available, then any other installed plugin except `simulate`. Override on the command line with `--backend sane` or `--simulate`. List plugins with `gnome-auto-scanner --list-backends`.
+
+To add a backend, implement the same methods as the built-in plugins and publish an entry point:
+
+```python
+class EsclBackend:
+    name = "escl"
+
+    def available(self) -> bool:
+        return True
+
+    def list_devices(self, timeout, cancel_event=None):
+        ...
+
+    def detect(self, explicit, timeout, cancel_event=None):
+        ...
+
+    def scan_sheet(self, device, duplex, dpi, mode, work, timeout, cancel_event=None):
+        ...
+```
+
+```toml
+[project.entry-points."gnome_auto_scanner.backends"]
+escl = "my_scanner_plugin:EsclBackend"
+```
+
+Install that package into the same uv tool environment, then set `backend = "escl"`.
 
 ## Brother driver notes
 
