@@ -61,7 +61,7 @@ Uninstall (keeps config, logs, and scans):
 
 ## Tray controls
 
-The icon and menu header show one of: Watching/Ready, Scanning, Paused, Waiting for Scanner, Jam / Cover Open, Error.
+The icon and menu header show one of: Watching/Ready, Scanning, Paused, Waiting for Scanner, Jam / Cover Open, Error. The tray icon uses a GNOME-symbolic scanner with a short green check flash after each successful save.
 
 Menu actions:
 

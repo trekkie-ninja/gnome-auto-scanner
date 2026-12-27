@@ -14,7 +14,8 @@ from dbus_next.constants import BusType
 from gnome_auto_scanner.dbus_hardening import harden_dbus_next_writer
 from gnome_auto_scanner.dbusmenu import MENU_OBJECT_PATH, DBusMenu, MenuItem
 from gnome_auto_scanner.engine import EngineState, EngineStatus, ScanEngine
-from gnome_auto_scanner.icons import ensure_icons, icon_dir, png_to_sni_pixmap
+from gnome_auto_scanner.icons import TrayIconName, ensure_icons, icon_pixmaps
+from gnome_auto_scanner.tray_state import TrayIconController
 from gnome_auto_scanner.logutil import get_logger
 from gnome_auto_scanner.notify import send_notification
 from gnome_auto_scanner.paths import log_file
@@ -38,7 +39,9 @@ class TrayApp:
         self.config_path = config_path
         self.prefs: PreferencesServer | None = None
         self.icons = ensure_icons()
-        self.pixmaps = {state: png_to_sni_pixmap(path) for state, path in self.icons.items()}
+        self.pixmaps = {state: icon_pixmaps(state) for state in TrayIconName}
+        self.icon_controller = TrayIconController()
+        self._flash_handle: asyncio.Handle | None = None
         self.item = StatusNotifierItem(app_id=APP_ID, title="GNOME Auto Scanner", menu_path=MENU_OBJECT_PATH)
         self.menu = DBusMenu()
         self.bus: MessageBus | None = None
@@ -47,7 +50,7 @@ class TrayApp:
         self._last_saved: str | None = None
         self._last_state: EngineState | None = None
         self._last_error: str | None = None
-        self._last_icon_state: EngineState | None = None
+        self._last_icon_state: TrayIconName | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         engine.add_listener(self._on_status)
         self.item.set_activate(self._on_activate)
@@ -125,23 +128,36 @@ class TrayApp:
             log.exception("failed to update tray status")
 
     def _apply_status_unsafe(self, status: EngineStatus) -> None:
-        if status.state != self._last_icon_state:
-            icon_path = self.icons.get(status.state, self.icons[EngineState.WATCHING])
+        icon_state = self.icon_controller.update(status)
+        if icon_state != self._last_icon_state:
             self.item.set_icon(
-                name=status.state.value,
-                theme_path=str(icon_dir()),
-                pixmap=self.pixmaps.get(status.state, self.pixmaps[EngineState.WATCHING]),
+                name="",
+                theme_path="",
+                pixmap=self.pixmaps[icon_state],
             )
             self.item.set_title(f"Scanner: {status.label}")
             self.item.set_tooltip(f"Scanner: {status.label}", status.scanner_name or "")
-            self._last_icon_state = status.state
-            _ = icon_path
+            self._last_icon_state = icon_state
+        self._schedule_flash_end()
         self._maybe_notify(status)
         self.item.set_item_is_menu(not self.engine.config.click_to_scan)
         self.menu.replace_items(self._menu_items(status))
         self._last_saved = status.last_saved
         self._last_state = status.state
         self._last_error = status.last_error
+
+    def _schedule_flash_end(self) -> None:
+        remaining = self.icon_controller.flash_remaining()
+        if self._flash_handle is not None:
+            self._flash_handle.cancel()
+            self._flash_handle = None
+        if remaining <= 0 or self._loop is None:
+            return
+        self._flash_handle = self._loop.call_later(remaining, self._end_saved_flash)
+
+    def _end_saved_flash(self) -> None:
+        self._flash_handle = None
+        self._apply_status(self.engine.snapshot())
 
     def _maybe_notify(self, status: EngineStatus) -> None:
         if not status.notifications:

@@ -1,6 +1,5 @@
 from gnome_auto_scanner.dbusmenu import MenuItem, build_layout, item_properties
-from gnome_auto_scanner.engine import EngineState
-from gnome_auto_scanner.icons import ensure_icons, png_to_sni_pixmap
+from gnome_auto_scanner.icons import TrayIconName, ensure_icons, png_to_sni_pixmap
 
 
 def test_menu_layout_includes_toggle_properties():
@@ -30,7 +29,7 @@ def test_item_properties_filter():
 def test_sni_pixmap_is_argb(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
     icons = ensure_icons()
-    pixmap = png_to_sni_pixmap(icons[EngineState.WATCHING])
+    pixmap = png_to_sni_pixmap(icons[TrayIconName.READY])
     width, height, data = pixmap[0]
-    assert width == 64 and height == 64
+    assert width == 48 and height == 48
     assert len(data) == width * height * 4
