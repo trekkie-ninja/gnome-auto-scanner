@@ -5,7 +5,7 @@ from pathlib import Path
 from gnome_auto_scanner.backend import ScanOutcome, ScanStatus
 from gnome_auto_scanner.engine import EngineState
 from tests.conftest import make_engine, write_page
-from tests.fakes import ScriptedBackend
+from tests.fakes import HungBackend, ScriptedBackend
 
 
 def _pdfs(output_dir: Path) -> list[Path]:
@@ -255,6 +255,47 @@ def test_unexpected_backend_exception_does_not_crash(config, clock, xdg):
     engine.retry_now()
     engine.step()
     assert engine.snapshot().state == EngineState.WATCHING
+
+
+def test_device_io_fault_retries_instead_of_sticking_in_jam(config, clock, xdg, output_dir):
+    backend = ScriptedBackend()
+    backend.device = "airscan:e1:Brother DS-940DWe (USB)"
+    backend.description = "Brother DS-940DWe (USB)"
+    backend.queue(
+        ScanOutcome(
+            ScanStatus.TRANSIENT,
+            message="scanimage: open of device airscan:e1:Brother DS-940DWe (USB) failed: Error during device I/O",
+            returncode=1,
+            stderr="scanimage: open of device airscan:e1:Brother DS-940DWe (USB) failed: Error during device I/O",
+        )
+    )
+    backend.queue(ScanOutcome(ScanStatus.SUCCESS))
+    engine = make_engine(config, backend, clock, xdg / "cache")
+    engine.step()
+    assert engine.snapshot().state == EngineState.ERROR
+    assert engine.snapshot().state != EngineState.JAM
+    engine.retry_now()
+    engine.step()
+    assert engine.snapshot().state == EngineState.WATCHING
+    assert engine.snapshot().session_count == 1
+    assert list(output_dir.glob("scan_*.pdf"))
+
+
+def test_reconnect_cancels_hung_scan_and_resumes(config, clock, xdg, output_dir):
+    backend = HungBackend()
+    engine = make_engine(config, backend, clock, xdg / "cache")
+    engine.start()
+    assert backend.started.wait(timeout=2)
+    backend.release_success = True
+    engine.reconnect()
+    assert backend.cancelled.wait(timeout=2)
+    deadline = __import__("time").time() + 2
+    while __import__("time").time() < deadline and engine.snapshot().session_count == 0:
+        __import__("time").sleep(0.05)
+    engine.stop()
+    assert backend.cancel_calls >= 1
+    assert engine.snapshot().session_count >= 1
+    assert list(output_dir.glob("scan_*.pdf"))
 
 
 def test_reconnect_click_retries_immediately(config, clock, xdg):

@@ -179,6 +179,10 @@ class ScanEngine:
         self._handle_stack_requests()
         if self._stop.is_set():
             return
+        if self._cancel_scan.is_set():
+            # A reconnect, pause, or retry asked the previous scanimage to die.
+            # Clear the flag so this new probe can run.
+            self._cancel_scan.clear()
 
         paused = self._paused
         scan_once = self._scan_once
@@ -244,6 +248,8 @@ class ScanEngine:
 
         if self._stop.is_set() or outcome.status == ScanStatus.CANCELLED:
             self._cleanup_work()
+            if self._reconnect_now or self._retry_now:
+                self._cancel_scan.clear()
             return
 
         self._handle_outcome(outcome)
@@ -253,6 +259,7 @@ class ScanEngine:
             self._paused = True
             self._scan_once = False
             self.config = replace(self.config, paused=True)
+        self._cancel_inflight()
         self._persist_config()
         self._wake.set()
         log.info("paused")
@@ -264,6 +271,7 @@ class ScanEngine:
             self.config = replace(self.config, paused=False)
             if self._state == EngineState.PAUSED:
                 self._state = EngineState.WATCHING
+        self._cancel_inflight()
         self._persist_config()
         self._wake.set()
         log.info("resumed")
@@ -317,6 +325,7 @@ class ScanEngine:
         with self._lock:
             self._retry_now = True
             self._next_attempt = 0.0
+        self._cancel_inflight()
         self._wake.set()
         log.info("retry requested")
 
@@ -325,8 +334,24 @@ class ScanEngine:
             self._reconnect_now = True
             self._retry_now = True
             self._next_attempt = 0.0
+            self._last_error = None
+            self._jam_announced = False
+            self._waiting_announced = False
+            if self._state in (EngineState.JAM, EngineState.ERROR, EngineState.WAITING):
+                self._state = EngineState.PAUSED if self._paused else EngineState.WATCHING
+        self._cancel_inflight()
         self._wake.set()
         log.info("reconnect requested")
+        self._emit()
+
+    def _cancel_inflight(self) -> None:
+        self._cancel_scan.set()
+        cancel = getattr(self.backend, "cancel", None)
+        if callable(cancel):
+            try:
+                cancel()
+            except Exception:
+                log.exception("failed to cancel in-flight scanner process")
 
     def request_finalize_stack(self) -> None:
         with self._lock:
@@ -529,8 +554,6 @@ class ScanEngine:
             outcome.status in (ScanStatus.DISCONNECTED, ScanStatus.TRANSIENT, ScanStatus.TIMEOUT)
             or looks_io_fault(blob)
         ):
-            return True
-        if outcome.status == ScanStatus.DISCONNECTED and looks_io_fault(blob) and self._device:
             return True
         return False
 

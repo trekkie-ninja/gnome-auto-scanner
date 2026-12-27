@@ -22,6 +22,7 @@ from gnome_auto_scanner.sane import (
     feeder_empty,
     looks_busy,
     looks_disconnected,
+    looks_io_fault,
     looks_jam_or_cover,
     mode_for,
     source_for,
@@ -99,6 +100,14 @@ def terminate_process(proc: subprocess.Popen, grace: float = 3.0) -> None:
 class SubprocessRunner:
     """Run a command, honouring timeout and cooperative cancellation."""
 
+    def __init__(self) -> None:
+        self._active: subprocess.Popen | None = None
+
+    def cancel_active(self) -> None:
+        proc = self._active
+        if proc is not None:
+            self._stop_group(proc)
+
     def run(
         self,
         cmd: list[str],
@@ -114,6 +123,7 @@ class SubprocessRunner:
                 text=True,
                 start_new_session=True,
             )
+            self._active = proc
         except FileNotFoundError as exc:
             raise ScanError(f"{cmd[0]} is not installed or not on PATH") from exc
         except OSError as exc:
@@ -137,6 +147,9 @@ class SubprocessRunner:
                 return CommandResult(proc.returncode or 0, stdout or "", stderr or "")
             except subprocess.TimeoutExpired:
                 continue
+            finally:
+                if proc.poll() is not None and self._active is proc:
+                    self._active = None
 
     def _stop_group(self, proc: subprocess.Popen) -> None:
         if proc.poll() is not None:
@@ -206,18 +219,36 @@ class SaneBackend:
 
     def __init__(self, runner: CommandRunner | None = None) -> None:
         self.runner = runner or SubprocessRunner()
+        self._cancel = threading.Event()
+
+    def cancel(self) -> None:
+        self._cancel.set()
+        cancel = getattr(self.runner, "cancel_active", None)
+        if callable(cancel):
+            cancel()
 
     def available(self) -> bool:
         from shutil import which
 
         return which("scanimage") is not None
 
+    def _merged_cancel(self, cancel_event: threading.Event | None) -> threading.Event:
+        if cancel_event is None:
+            return self._cancel
+        if self._cancel.is_set():
+            cancel_event.set()
+        return cancel_event
+
     def list_devices(
         self,
         timeout: float,
         cancel_event: threading.Event | None = None,
     ) -> list[tuple[str, str]]:
-        result = self.runner.run(["scanimage", "-L"], timeout=timeout, cancel_event=cancel_event)
+        result = self.runner.run(
+            ["scanimage", "-L"],
+            timeout=timeout,
+            cancel_event=self._merged_cancel(cancel_event),
+        )
         if result.cancelled:
             raise ScanError("Device listing cancelled")
         if result.timed_out:
@@ -262,7 +293,7 @@ class SaneBackend:
             "--batch-start=1",
             f"--batch-count={pages_expected}",
         ]
-        result = self.runner.run(cmd, timeout=timeout, cancel_event=cancel_event)
+        result = self.runner.run(cmd, timeout=timeout, cancel_event=self._merged_cancel(cancel_event))
         output = result.output
         files = _collect_pages(work)
 
@@ -341,6 +372,14 @@ class SaneBackend:
             return ScanOutcome(
                 ScanStatus.BUSY,
                 message=_last_line(output) or "Scanner is busy",
+                returncode=result.returncode,
+                stderr=output,
+            )
+        if looks_io_fault(output) and "invalid argument" not in output.lower():
+            log.error("transient device I/O rc=%s stderr=%s", result.returncode, output.strip())
+            return ScanOutcome(
+                ScanStatus.TRANSIENT,
+                message=_last_line(output) or "Error during device I/O",
                 returncode=result.returncode,
                 stderr=output,
             )

@@ -70,3 +70,29 @@ class ScriptedBackend:
                 pages.append(write_page(work / f"page-{index}.png"))
             item.pages = pages
         return item
+
+
+class HungBackend(ScriptedBackend):
+    def __init__(self) -> None:
+        super().__init__()
+        self.started = threading.Event()
+        self.cancelled = threading.Event()
+        self.cancel_calls = 0
+        self.release_success = False
+
+    def cancel(self) -> None:
+        self.cancel_calls += 1
+        self.cancelled.set()
+
+    def scan_sheet(self, device, duplex, dpi, mode, work, timeout, cancel_event=None):
+        self.scan_calls += 1
+        if self.release_success and self.cancelled.is_set():
+            work.mkdir(parents=True, exist_ok=True)
+            pages = [write_page(work / "page-1.png"), write_page(work / "page-2.png")]
+            return ScanOutcome(ScanStatus.SUCCESS, pages=pages)
+        self.started.set()
+        while True:
+            if (cancel_event is not None and cancel_event.is_set()) or self.cancelled.is_set():
+                self.cancelled.set()
+                return ScanOutcome(ScanStatus.CANCELLED, message="Scan cancelled")
+            threading.Event().wait(0.05)

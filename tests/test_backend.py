@@ -113,6 +113,21 @@ def test_cover_open_is_classified(tmp_path: Path):
     assert outcome.status == ScanStatus.JAM
 
 
+def test_airscan_device_io_is_transient_not_jam(tmp_path: Path):
+    runner = FakeRunner(
+        CommandResult(
+            1,
+            "",
+            "scanimage: open of device airscan:e1:Brother DS-940DWe (USB) failed: Error during device I/O",
+        )
+    )
+    backend = SaneBackend(runner)
+    outcome = backend.scan_sheet(
+        "airscan:e1:Brother DS-940DWe (USB)", True, 300, "color", tmp_path / "sheet", 10
+    )
+    assert outcome.status == ScanStatus.TRANSIENT
+
+
 def test_disconnect_is_classified(tmp_path: Path):
     runner = FakeRunner(CommandResult(1, "", "scanimage: open of device brother5: failed: Invalid argument"))
     backend = SaneBackend(runner)
