@@ -91,7 +91,7 @@ Menu actions:
 
 Left-clicking the tray icon scans immediately by default. Right-click still opens the menu. Turn that off in Preferences or with `click_to_scan = false`.
 
-Empty-feeder polling stays quiet. Notifications fire for saved scans, disconnects, reconnects, jam/cover-open, and errors. A jam or cover-open condition produces a single desktop notification, not a stream of repeats while you clear the feeder.
+Empty-feeder polling stays quiet. After the scanner is found, later polls reuse that device instead of running `scanimage -L` every cycle. For a USB `airscan:` device, the app asks local `ipp-usb` for eSCL `ScannerStatus` and starts `scanimage` only when the ADF reports paper. Notifications fire for saved scans, disconnects, reconnects, jam/cover-open, and errors. A jam or cover-open condition produces a single desktop notification, not a stream of repeats while you clear the feeder.
 
 ## Preferences
 
@@ -140,8 +140,8 @@ Logs rotate at `~/.local/state/gnome-auto-scanner/scanner.log` and also go to st
 
 | Condition | Behavior |
 | --- | --- |
-| Feeder empty | Idle Watching state, quiet polling |
-| Scanner off, asleep, or unplugged | Waiting for Scanner, periodic `scanimage -L`, auto-resume on return |
+| Feeder empty | Idle Watching state, quiet polling. USB `airscan:` devices are checked with eSCL `ScannerStatus` instead of a full scan |
+| Scanner off, asleep, or unplugged | Waiting for Scanner, periodic `scanimage -L`, auto-resume on return. A refused local eSCL connection also enters Waiting |
 | Hung `scanimage` | Per-sheet timeout, terminate/kill the process group, clean temp files, Retry Now |
 | Transient SANE/USB/IO or corrupt pages | Log stderr and exit code, never write a partial PDF, bounded backoff, Retry Now |
 | Paper jam or cover open | Jam / Cover Open state, one notification, backoff until the scanner responds normally, Retry Now, auto-resume after the jam is cleared |
@@ -173,7 +173,7 @@ uv run gnome-auto-scanner --list
 
 ## Scanner backend plugins
 
-Scanning is isolated behind a backend plugin interface. The engine talks only to `list_devices`, `detect`, and `scan_sheet`, so a future eSCL/AirScan client, vendor CLI, or other SANE wrapper can be added without changing the tray or recovery loop.
+Scanning is isolated behind a backend plugin interface. The engine talks to `list_devices`, `detect`, and `scan_sheet`, and may call optional `probe_feeder` when a backend can report ADF state without starting a scan. A future eSCL/AirScan client, vendor CLI, or other SANE wrapper can be added without changing the tray or recovery loop.
 
 Built-in plugins:
 
@@ -206,6 +206,10 @@ class EsclBackend:
 
     def scan_sheet(self, device, duplex, dpi, mode, work, timeout, cancel_event=None):
         ...
+
+    def probe_feeder(self, device, timeout=2.0):
+        # Optional. Return "empty", "loaded", "disconnected", or None to fall back to scan_sheet.
+        return None
 ```
 
 ```toml

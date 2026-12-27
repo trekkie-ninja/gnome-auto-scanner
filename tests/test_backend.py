@@ -4,7 +4,8 @@ import threading
 import time
 from pathlib import Path
 
-from gnome_auto_scanner.backend import CommandResult, SaneBackend, ScanStatus, SubprocessRunner
+from gnome_auto_scanner.backend import CommandResult, FeederState, SaneBackend, ScanStatus, SubprocessRunner
+from gnome_auto_scanner.escl import parse_adf_state
 from tests.conftest import write_page
 
 
@@ -310,3 +311,53 @@ def test_backend_cancel_does_not_poison_later_calls(tmp_path: Path):
     runner.writer = writer
     outcome = backend.scan_sheet("brother5:bus2;dev1", True, 300, "color", work, 10)
     assert outcome.status == ScanStatus.SUCCESS
+
+
+_STATUS_XML = """<?xml version="1.0" encoding="UTF-8"?>
+<scan:ScannerStatus xmlns:scan="http://schemas.hp.com/imaging/escl/2011/05/03"
+                    xmlns:pwg="http://www.pwg.org/schemas/2010/12/sm">
+  <pwg:State>Idle</pwg:State>
+  <scan:AdfState>{adf}</scan:AdfState>
+</scan:ScannerStatus>
+"""
+
+
+def test_parse_adf_state_ignores_namespaces():
+    assert parse_adf_state(_STATUS_XML.format(adf="ScannerAdfEmpty")) == "ScannerAdfEmpty"
+    assert parse_adf_state(_STATUS_XML.format(adf="ScannerAdfLoaded")) == "ScannerAdfLoaded"
+
+
+def test_probe_feeder_empty_and_loaded_for_usb_airscan():
+    backend = SaneBackend(
+        FakeRunner(CommandResult(0, "", "")),
+        status_fetcher=lambda port, timeout: _STATUS_XML.format(adf="ScannerAdfEmpty"),
+        port_finder=lambda timeout: [60000],
+    )
+    device = "airscan:e1:Brother DS-940DWe (USB)"
+    assert backend.probe_feeder(device) == FeederState.EMPTY
+
+    backend._status_fetcher = lambda port, timeout: _STATUS_XML.format(adf="ScannerAdfLoaded")
+    assert backend.probe_feeder(device) == FeederState.LOADED
+
+
+def test_probe_feeder_connection_refused_is_disconnected():
+    def refuse(port, timeout):
+        raise ConnectionRefusedError("connection refused")
+
+    backend = SaneBackend(
+        FakeRunner(CommandResult(0, "", "")),
+        status_fetcher=refuse,
+        port_finder=lambda timeout: [60000],
+    )
+    assert backend.probe_feeder("airscan:e1:Brother DS-940DWe (USB)") == FeederState.DISCONNECTED
+
+
+def test_probe_feeder_falls_back_for_non_usb_or_bad_status():
+    backend = SaneBackend(
+        FakeRunner(CommandResult(0, "", "")),
+        status_fetcher=lambda port, timeout: "<not-xml",
+        port_finder=lambda timeout: [60000],
+    )
+    assert backend.probe_feeder("brother5:bus2;dev1") is None
+    assert backend.probe_feeder("airscan:e0:Office Scanner") is None
+    assert backend.probe_feeder("airscan:e1:Brother DS-940DWe (USB)") is None

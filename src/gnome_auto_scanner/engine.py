@@ -10,7 +10,7 @@ from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
 
-from gnome_auto_scanner.backend import ScanBackend, ScanOutcome, ScanStatus
+from gnome_auto_scanner.backend import FeederState, ScanBackend, ScanOutcome, ScanStatus
 from gnome_auto_scanner.config import AppConfig, save_config
 from gnome_auto_scanner.logutil import get_logger
 from gnome_auto_scanner.paths import cache_dir
@@ -197,38 +197,24 @@ class ScanEngine:
             return
 
         self._retry_now = False
-        try:
-            device, desc = self.backend.detect(
-                self.config.device or None,
-                timeout=self.config.list_timeout,
-                cancel_event=self._cancel_scan,
-            )
-        except ScanError as exc:
-            if self._stop.is_set() or self._cancel_scan.is_set():
-                if not self._stop.is_set() and not (self._retry_now or self._reconnect_now):
-                    self._sleep(0.05)
-                return
-            self._enter_waiting(str(exc))
-            self._schedule(self._reconnect_delay())
+        resolved = self._resolve_device()
+        if resolved is None:
             return
-        except Exception as exc:
-            log.exception("device detection failed: %s", exc)
-            self._enter_waiting(f"Device detection failed: {exc}")
-            self._schedule(self._reconnect_delay())
-            return
-
-        with self._lock:
-            previous_waiting = self._state == EngineState.WAITING
-            self._device = device
-            self._scanner_name = desc
-        if previous_waiting:
-            log.info("scanner reconnected device=%s name=%s", device, desc)
-            self._last_error = None
-            self._retry_count = 0
-            self._waiting_announced = False
+        device, _desc = resolved
         self._reconnect_now = False
 
-        if self._state != EngineState.JAM:
+        feeder = self._probe_feeder(device)
+        if feeder == FeederState.DISCONNECTED:
+            self._enter_waiting("Scanner disconnected")
+            self._schedule(self._reconnect_delay())
+            return
+        if feeder == FeederState.EMPTY and not scan_once:
+            self._note_empty_feeder()
+            return
+
+        # Show Scanning only when paper is confirmed, or for an explicit scan-once.
+        # Empty fallback polls must not flicker Watching -> Scanning -> Watching.
+        if self._state != EngineState.JAM and (feeder == FeederState.LOADED or scan_once):
             self._set_state(EngineState.SCANNING)
         self._cancel_scan.clear()
         try:
@@ -324,6 +310,9 @@ class ScanEngine:
         )
         if previous_backend != self.config.backend:
             log.info("backend changed from %s to %s", previous_backend, self.config.backend)
+            self._forget_device()
+        elif self.config.device and self._device and self.config.device != self._device:
+            self._forget_device()
         return self.config
 
     def request_retry(self) -> None:
@@ -418,17 +407,7 @@ class ScanEngine:
 
     def _handle_outcome(self, outcome: ScanOutcome) -> None:
         if outcome.status == ScanStatus.EMPTY:
-            self._cleanup_work()
-            self._retry_count = 0
-            self._clear_jam_if_needed()
-            if not self._empty_announced:
-                log.info("feeder empty; polling quietly")
-                self._empty_announced = True
-            if self._paused and not self._scan_once:
-                self._set_state(EngineState.PAUSED)
-            else:
-                self._set_state(EngineState.WATCHING)
-            self._schedule(self.config.poll_interval)
+            self._note_empty_feeder()
             return
 
         self._empty_announced = False
@@ -534,6 +513,76 @@ class ScanEngine:
             total = len(self._stack)
         log.info("held sheet pages=%s stack_pages=%s", len(held), total)
         self._emit()
+
+    def _resolve_device(self) -> tuple[str, str] | None:
+        configured = self.config.device or None
+        cached = self._device
+        if cached and not self._reconnect_now and (not configured or configured == cached):
+            return cached, self._scanner_name or cached
+        try:
+            device, desc = self.backend.detect(
+                configured,
+                timeout=self.config.list_timeout,
+                cancel_event=self._cancel_scan,
+            )
+        except ScanError as exc:
+            if self._stop.is_set() or self._cancel_scan.is_set():
+                if not self._stop.is_set() and not (self._retry_now or self._reconnect_now):
+                    self._sleep(0.05)
+                return None
+            self._enter_waiting(str(exc))
+            self._schedule(self._reconnect_delay())
+            return None
+        except Exception as exc:
+            log.exception("device detection failed: %s", exc)
+            self._enter_waiting(f"Device detection failed: {exc}")
+            self._schedule(self._reconnect_delay())
+            return None
+
+        with self._lock:
+            previous_waiting = self._state == EngineState.WAITING
+            self._device = device
+            self._scanner_name = desc
+        if previous_waiting:
+            log.info("scanner reconnected device=%s name=%s", device, desc)
+            self._last_error = None
+            self._retry_count = 0
+            self._waiting_announced = False
+        return device, desc
+
+    def _probe_feeder(self, device: str) -> FeederState | None:
+        probe = getattr(self.backend, "probe_feeder", None)
+        if not callable(probe):
+            return None
+        try:
+            result = probe(device, timeout=2.0)
+        except Exception:
+            log.exception("feeder probe failed; falling back to scan")
+            return None
+        if result is None or isinstance(result, FeederState):
+            return result
+        try:
+            return FeederState(str(result))
+        except ValueError:
+            return None
+
+    def _note_empty_feeder(self) -> None:
+        self._cleanup_work()
+        self._retry_count = 0
+        self._clear_jam_if_needed()
+        if not self._empty_announced:
+            log.info("feeder empty; polling quietly")
+            self._empty_announced = True
+        if self._paused and not self._scan_once:
+            self._set_state(EngineState.PAUSED)
+        else:
+            self._set_state(EngineState.WATCHING)
+        self._schedule(self.config.poll_interval)
+
+    def _forget_device(self) -> None:
+        with self._lock:
+            self._device = None
+            self._scanner_name = None
 
     def _handle_stack_requests(self) -> None:
         finalize = False

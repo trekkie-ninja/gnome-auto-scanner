@@ -3,10 +3,10 @@ from __future__ import annotations
 import time
 from pathlib import Path
 
-from gnome_auto_scanner.backend import ScanOutcome, ScanStatus
+from gnome_auto_scanner.backend import FeederState, ScanOutcome, ScanStatus
 from gnome_auto_scanner.engine import EngineState
 from tests.conftest import make_engine, write_page
-from tests.fakes import HungBackend, ScriptedBackend
+from tests.fakes import HungBackend, ProbeBackend, ScriptedBackend
 
 
 def _pdfs(output_dir: Path) -> list[Path]:
@@ -343,6 +343,86 @@ def test_reconnect_cancels_hung_scan_and_resumes(config, clock, xdg, output_dir)
     assert backend.cancel_calls >= 1
     assert engine.snapshot().session_count >= 1
     assert list(output_dir.glob("scan_*.pdf"))
+
+
+def test_detect_is_cached_across_empty_polls(config, clock, xdg):
+    backend = ScriptedBackend()
+    engine = make_engine(config, backend, clock, xdg / "cache")
+    engine.step()
+    engine.step()
+    engine.step()
+    assert backend.detect_calls == 1
+    assert backend.scan_calls == 3
+    assert engine.snapshot().device == backend.device
+
+
+def test_detect_runs_again_after_disconnect_and_reconnect(config, clock, xdg):
+    backend = ScriptedBackend()
+    backend.queue(ScanOutcome(ScanStatus.DISCONNECTED, message="Scanner disconnected"))
+    engine = make_engine(config, backend, clock, xdg / "cache")
+    engine.step()
+    assert engine.snapshot().state == EngineState.WAITING
+    assert engine.snapshot().device is None
+    assert backend.detect_calls == 1
+
+    backend.queue(ScanOutcome(ScanStatus.EMPTY))
+    engine.step()
+    assert backend.detect_calls == 2
+    assert engine.snapshot().state == EngineState.WATCHING
+
+    engine.request_reconnect()
+    engine.step()
+    assert backend.detect_calls == 3
+
+
+def test_escl_empty_feeder_stays_watching_without_scanning(config, clock, xdg):
+    backend = ProbeBackend()
+    backend.feeder = FeederState.EMPTY
+    engine = make_engine(config, backend, clock, xdg / "cache")
+    seen: list[EngineState] = []
+    engine.add_listener(lambda status: seen.append(status.state))
+    engine.step()
+    engine.step()
+    assert backend.probe_calls == 2
+    assert backend.scan_calls == 0
+    assert backend.detect_calls == 1
+    assert engine.snapshot().state == EngineState.WATCHING
+    assert EngineState.SCANNING not in seen
+
+
+def test_escl_loaded_feeder_starts_scan(config, clock, xdg, output_dir):
+    backend = ProbeBackend()
+    backend.feeder = FeederState.LOADED
+    backend.queue(ScanOutcome(ScanStatus.SUCCESS))
+    engine = make_engine(config, backend, clock, xdg / "cache")
+    seen: list[EngineState] = []
+    engine.add_listener(lambda status: seen.append(status.state))
+    engine.step()
+    assert backend.scan_calls == 1
+    assert engine.snapshot().session_count == 1
+    assert EngineState.SCANNING in seen
+    assert list(output_dir.glob("scan_*.pdf"))
+
+
+def test_escl_connection_refused_enters_waiting(config, clock, xdg):
+    backend = ProbeBackend()
+    backend.feeder = FeederState.DISCONNECTED
+    engine = make_engine(config, backend, clock, xdg / "cache")
+    engine.step()
+    assert engine.snapshot().state == EngineState.WAITING
+    assert engine.snapshot().device is None
+    assert backend.scan_calls == 0
+
+
+def test_missing_probe_feeder_falls_back_to_scan_sheet(config, clock, xdg):
+    backend = ScriptedBackend()
+    engine = make_engine(config, backend, clock, xdg / "cache")
+    seen: list[EngineState] = []
+    engine.add_listener(lambda status: seen.append(status.state))
+    engine.step()
+    assert backend.scan_calls == 1
+    assert engine.snapshot().state == EngineState.WATCHING
+    assert EngineState.SCANNING not in seen
 
 
 def test_reconnect_click_retries_immediately(config, clock, xdg):

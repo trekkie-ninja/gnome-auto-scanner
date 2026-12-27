@@ -14,6 +14,13 @@ from pathlib import Path
 from typing import Protocol
 
 from gnome_auto_scanner.devices import detect_device, parse_device_list
+from gnome_auto_scanner.escl import (
+    discover_ipp_usb_ports,
+    fetch_scanner_status,
+    is_airscan_usb,
+    is_connection_refused,
+    parse_adf_state,
+)
 from gnome_auto_scanner.logutil import get_logger
 from gnome_auto_scanner.pdf import natural_key, validate_image
 from gnome_auto_scanner.sane import (
@@ -41,6 +48,12 @@ class ScanStatus(str, Enum):
     TRANSIENT = "transient"
     CORRUPT = "corrupt"
     JAM = "jam"
+
+
+class FeederState(str, Enum):
+    EMPTY = "empty"
+    LOADED = "loaded"
+    DISCONNECTED = "disconnected"
 
 
 @dataclass
@@ -248,14 +261,30 @@ class ScanBackend(Protocol):
         cancel_event: threading.Event | None = None,
     ) -> ScanOutcome: ...
 
+    def probe_feeder(
+        self,
+        device: str,
+        timeout: float = 2.0,
+    ) -> FeederState | None: ...
+
 
 class SaneBackend:
     """SANE/`scanimage` backend, including Brother DS-940DWe brother5/airscan support."""
 
     name = "sane"
 
-    def __init__(self, runner: CommandRunner | None = None) -> None:
+    def __init__(
+        self,
+        runner: CommandRunner | None = None,
+        *,
+        status_fetcher=None,
+        port_finder=None,
+    ) -> None:
         self.runner = runner or SubprocessRunner()
+        self._status_fetcher = status_fetcher or fetch_scanner_status
+        self._port_finder = port_finder or discover_ipp_usb_ports
+        self._escl_port: int | None = None
+        self._last_description = ""
 
     def cancel(self) -> None:
         """Stop only the scanimage process that is running right now."""
@@ -291,7 +320,52 @@ class SaneBackend:
         cancel_event: threading.Event | None = None,
     ) -> tuple[str, str]:
         devices = self.list_devices(timeout, cancel_event)
-        return detect_device(devices, explicit)
+        device, description = detect_device(devices, explicit)
+        self._last_description = description
+        return device, description
+
+    def probe_feeder(self, device: str, timeout: float = 2.0) -> FeederState | None:
+        """Cheap ADF check for local airscan USB devices. None means fall back to scan_sheet."""
+        if not is_airscan_usb(device, self._last_description):
+            return None
+        ports = []
+        if self._escl_port is not None:
+            ports.append(self._escl_port)
+        try:
+            for port in self._port_finder(timeout):
+                if port not in ports:
+                    ports.append(port)
+        except Exception:
+            log.debug("ipp-usb port discovery failed", exc_info=True)
+        if not ports:
+            ports = [60000]
+
+        last_error: Exception | None = None
+        refused = 0
+        for port in ports:
+            try:
+                xml_text = self._status_fetcher(port, timeout)
+            except Exception as exc:
+                last_error = exc
+                if is_connection_refused(exc):
+                    refused += 1
+                    continue
+                log.debug("eSCL ScannerStatus failed on port %s: %s", port, exc)
+                continue
+            adf_state = parse_adf_state(xml_text)
+            if not adf_state:
+                return None
+            self._escl_port = port
+            if adf_state == "ScannerAdfEmpty":
+                return FeederState.EMPTY
+            return FeederState.LOADED
+
+        if refused and refused == len(ports):
+            self._escl_port = None
+            return FeederState.DISCONNECTED
+        if last_error is not None:
+            log.debug("eSCL probe unavailable, falling back to scanimage: %s", last_error)
+        return None
 
     def scan_sheet(
         self,

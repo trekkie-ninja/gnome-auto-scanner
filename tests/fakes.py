@@ -3,7 +3,7 @@ from __future__ import annotations
 import threading
 from pathlib import Path
 
-from gnome_auto_scanner.backend import ScanOutcome, ScanStatus
+from gnome_auto_scanner.backend import FeederState, ScanOutcome, ScanStatus
 from gnome_auto_scanner.sane import ScanError
 from tests.conftest import write_page
 
@@ -70,6 +70,19 @@ class ScriptedBackend:
                 pages.append(write_page(work / f"page-{index}.png"))
             item.pages = pages
         return item
+
+
+class ProbeBackend(ScriptedBackend):
+    def __init__(self) -> None:
+        super().__init__()
+        self.device = "airscan:e1:Brother DS-940DWe (USB)"
+        self.description = "Brother DS-940DWe (USB)"
+        self.feeder = FeederState.EMPTY
+        self.probe_calls = 0
+
+    def probe_feeder(self, device, timeout=2.0):
+        self.probe_calls += 1
+        return self.feeder
 
 
 class HungBackend(ScriptedBackend):
