@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 from pathlib import Path
 
 from gnome_auto_scanner.backend import ScanOutcome, ScanStatus
@@ -279,6 +280,52 @@ def test_device_io_fault_retries_instead_of_sticking_in_jam(config, clock, xdg, 
     assert engine.snapshot().state == EngineState.WATCHING
     assert engine.snapshot().session_count == 1
     assert list(output_dir.glob("scan_*.pdf"))
+
+
+def _assert_recovers_after_cancel(engine, backend, output_dir):
+    deadline = time.time() + 2
+    while time.time() < deadline and engine.snapshot().session_count == 0:
+        time.sleep(0.05)
+    assert backend.cancel_calls >= 1
+    assert engine.snapshot().session_count >= 1
+    assert list(output_dir.glob("scan_*.pdf"))
+
+
+def test_request_retry_cancels_inflight_scan_and_later_scans_succeed(config, clock, xdg, output_dir):
+    backend = HungBackend()
+    engine = make_engine(config, backend, clock, xdg / "cache")
+    engine.start()
+    assert backend.started.wait(timeout=2)
+    backend.release_success = True
+    engine.request_retry()
+    assert backend.cancelled.wait(timeout=2)
+    _assert_recovers_after_cancel(engine, backend, output_dir)
+    engine.stop()
+
+
+def test_request_reconnect_cancels_inflight_scan_and_later_scans_succeed(config, clock, xdg, output_dir):
+    backend = HungBackend()
+    engine = make_engine(config, backend, clock, xdg / "cache")
+    engine.start()
+    assert backend.started.wait(timeout=2)
+    backend.release_success = True
+    engine.request_reconnect()
+    assert backend.cancelled.wait(timeout=2)
+    _assert_recovers_after_cancel(engine, backend, output_dir)
+    engine.stop()
+
+
+def test_pause_and_resume_cancel_inflight_scan_and_later_scans_succeed(config, clock, xdg, output_dir):
+    backend = HungBackend()
+    engine = make_engine(config, backend, clock, xdg / "cache")
+    engine.start()
+    assert backend.started.wait(timeout=2)
+    engine.pause()
+    assert backend.cancelled.wait(timeout=2)
+    backend.release_success = True
+    engine.resume()
+    _assert_recovers_after_cancel(engine, backend, output_dir)
+    engine.stop()
 
 
 def test_reconnect_cancels_hung_scan_and_resumes(config, clock, xdg, output_dir):

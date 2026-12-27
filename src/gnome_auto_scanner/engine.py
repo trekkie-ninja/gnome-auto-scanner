@@ -205,6 +205,8 @@ class ScanEngine:
             )
         except ScanError as exc:
             if self._stop.is_set() or self._cancel_scan.is_set():
+                if not self._stop.is_set() and not (self._retry_now or self._reconnect_now):
+                    self._sleep(0.05)
                 return
             self._enter_waiting(str(exc))
             self._schedule(self._reconnect_delay())
@@ -250,6 +252,9 @@ class ScanEngine:
             self._cleanup_work()
             if self._reconnect_now or self._retry_now:
                 self._cancel_scan.clear()
+                return
+            if outcome.status == ScanStatus.CANCELLED and not self._stop.is_set() and not self._paused:
+                self._sleep(0.05)
             return
 
         self._handle_outcome(outcome)
@@ -320,6 +325,12 @@ class ScanEngine:
         if previous_backend != self.config.backend:
             log.info("backend changed from %s to %s", previous_backend, self.config.backend)
         return self.config
+
+    def request_retry(self) -> None:
+        self.retry_now()
+
+    def request_reconnect(self) -> None:
+        self.reconnect()
 
     def retry_now(self) -> None:
         with self._lock:

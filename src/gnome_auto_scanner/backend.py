@@ -101,10 +101,14 @@ class SubprocessRunner:
     """Run a command, honouring timeout and cooperative cancellation."""
 
     def __init__(self) -> None:
+        self._lock = threading.Lock()
         self._active: subprocess.Popen | None = None
+        self._cancel_requested = False
 
     def cancel_active(self) -> None:
-        proc = self._active
+        with self._lock:
+            self._cancel_requested = True
+            proc = self._active
         if proc is not None:
             self._stop_group(proc)
 
@@ -115,6 +119,9 @@ class SubprocessRunner:
         cancel_event: threading.Event | None = None,
     ) -> CommandResult:
         log.debug("exec %s", " ".join(cmd))
+        with self._lock:
+            # A cancel applies only to the call that is starting now.
+            self._cancel_requested = False
         try:
             proc = subprocess.Popen(
                 cmd,
@@ -123,33 +130,63 @@ class SubprocessRunner:
                 text=True,
                 start_new_session=True,
             )
-            self._active = proc
         except FileNotFoundError as exc:
             raise ScanError(f"{cmd[0]} is not installed or not on PATH") from exc
         except OSError as exc:
             raise ScanError(f"Failed to start {cmd[0]}: {exc}") from exc
 
+        with self._lock:
+            self._active = proc
+            cancelled_during_start = self._cancel_requested
+        if cancelled_during_start:
+            self._stop_group(proc)
+
         deadline = time.monotonic() + max(0.1, timeout)
-        stdout = ""
-        stderr = ""
-        while True:
-            if cancel_event is not None and cancel_event.is_set():
-                self._stop_group(proc)
-                stdout, stderr = self._drain(proc)
-                return CommandResult(proc.returncode or -signal.SIGTERM, stdout, stderr, cancelled=True)
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                self._stop_group(proc)
-                stdout, stderr = self._drain(proc)
-                return CommandResult(proc.returncode or -signal.SIGKILL, stdout, stderr, timed_out=True)
-            try:
-                stdout, stderr = proc.communicate(timeout=min(0.2, remaining))
-                return CommandResult(proc.returncode or 0, stdout or "", stderr or "")
-            except subprocess.TimeoutExpired:
-                continue
-            finally:
-                if proc.poll() is not None and self._active is proc:
+        try:
+            while True:
+                if self._was_cancelled(cancel_event):
+                    self._stop_group(proc)
+                    stdout, stderr = self._drain(proc)
+                    self._reap(proc)
+                    return CommandResult(proc.returncode or -signal.SIGTERM, stdout, stderr, cancelled=True)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    self._stop_group(proc)
+                    stdout, stderr = self._drain(proc)
+                    self._reap(proc)
+                    return CommandResult(proc.returncode or -signal.SIGKILL, stdout, stderr, timed_out=True)
+                try:
+                    stdout, stderr = proc.communicate(timeout=min(0.2, remaining))
+                    self._reap(proc)
+                    if self._was_cancelled(cancel_event):
+                        return CommandResult(proc.returncode or -signal.SIGTERM, stdout or "", stderr or "", cancelled=True)
+                    return CommandResult(proc.returncode or 0, stdout or "", stderr or "")
+                except subprocess.TimeoutExpired:
+                    continue
+        finally:
+            self._reap(proc)
+            with self._lock:
+                if self._active is proc:
                     self._active = None
+                self._cancel_requested = False
+
+    def _was_cancelled(self, cancel_event: threading.Event | None) -> bool:
+        if cancel_event is not None and cancel_event.is_set():
+            return True
+        with self._lock:
+            return self._cancel_requested
+
+    def _reap(self, proc: subprocess.Popen) -> None:
+        if proc.poll() is None:
+            try:
+                proc.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                terminate_process(proc, grace=0.2)
+        else:
+            try:
+                proc.wait(timeout=0)
+            except Exception:
+                pass
 
     def _stop_group(self, proc: subprocess.Popen) -> None:
         if proc.poll() is not None:
@@ -219,10 +256,9 @@ class SaneBackend:
 
     def __init__(self, runner: CommandRunner | None = None) -> None:
         self.runner = runner or SubprocessRunner()
-        self._cancel = threading.Event()
 
     def cancel(self) -> None:
-        self._cancel.set()
+        """Stop only the scanimage process that is running right now."""
         cancel = getattr(self.runner, "cancel_active", None)
         if callable(cancel):
             cancel()
@@ -232,13 +268,6 @@ class SaneBackend:
 
         return which("scanimage") is not None
 
-    def _merged_cancel(self, cancel_event: threading.Event | None) -> threading.Event:
-        if cancel_event is None:
-            return self._cancel
-        if self._cancel.is_set():
-            cancel_event.set()
-        return cancel_event
-
     def list_devices(
         self,
         timeout: float,
@@ -247,7 +276,7 @@ class SaneBackend:
         result = self.runner.run(
             ["scanimage", "-L"],
             timeout=timeout,
-            cancel_event=self._merged_cancel(cancel_event),
+            cancel_event=cancel_event,
         )
         if result.cancelled:
             raise ScanError("Device listing cancelled")
@@ -293,7 +322,7 @@ class SaneBackend:
             "--batch-start=1",
             f"--batch-count={pages_expected}",
         ]
-        result = self.runner.run(cmd, timeout=timeout, cancel_event=self._merged_cancel(cancel_event))
+        result = self.runner.run(cmd, timeout=timeout, cancel_event=cancel_event)
         output = result.output
         files = _collect_pages(work)
 
