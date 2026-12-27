@@ -32,7 +32,17 @@ chmod +x install.sh uninstall.sh
 ./install.sh
 ```
 
-`install.sh` runs `uv tool install`, writes a default config, and enables XDG autostart.
+`install.sh` runs `uv tool install`, writes a default config, and enables **one** login startup method. The default is the systemd user service when `systemctl --user` is available, otherwise GNOME XDG autostart. Re-running the installer, or passing `--startup`, disables the other method so two copies cannot launch at login.
+
+```bash
+./install.sh --startup systemd
+./install.sh --startup autostart
+./install.sh --startup none
+```
+
+You can also set `GNOME_AUTO_SCANNER_STARTUP=systemd|autostart|none`.
+
+Only one `gnome-auto-scanner` process can run per user. A second launch exits with a clear message instead of competing for `scanimage`. The lock lives in `$XDG_RUNTIME_DIR` and is released automatically if the process crashes.
 
 From a checkout you can also run:
 
@@ -46,7 +56,7 @@ Start the installed tool with:
 ~/.local/bin/gnome-auto-scanner
 ```
 
-Optional systemd user service:
+If startup is set to systemd:
 
 ```bash
 systemctl --user enable --now gnome-auto-scanner.service

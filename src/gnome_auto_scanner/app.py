@@ -9,6 +9,7 @@ from pathlib import Path
 
 from gnome_auto_scanner.config import ensure_config, load_config
 from gnome_auto_scanner.engine import ScanEngine
+from gnome_auto_scanner.instance import InstanceLock, InstanceLockError
 from gnome_auto_scanner.logutil import setup_logging
 from gnome_auto_scanner.paths import cache_dir, config_file, log_file
 from gnome_auto_scanner.registry import list_backend_names, select_backend
@@ -97,24 +98,36 @@ def main(argv: list[str] | None = None) -> int:
     engine = ScanEngine(config, backend, config_path=config_path, persist=True)
     log.info("logging to %s", log_file())
 
-    if args.once:
-        return _run_once(engine)
-
-    if args.headless:
-        return _run_headless(engine)
+    lock = InstanceLock()
+    try:
+        lock.acquire()
+    except InstanceLockError as exc:
+        message = f"{exc}. Not starting a second instance."
+        log.error(message)
+        print(f"gnome-auto-scanner: {message}", file=sys.stderr)
+        return 1
 
     try:
-        from gnome_auto_scanner.tray import run_tray
-    except Exception as exc:
-        log.error("Tray UI unavailable (%s); falling back to headless mode", exc)
-        return _run_headless(engine)
+        if args.once:
+            return _run_once(engine)
 
-    engine.start()
-    try:
-        run_tray(engine, config_path=config_path)
+        if args.headless:
+            return _run_headless(engine)
+
+        try:
+            from gnome_auto_scanner.tray import run_tray
+        except Exception as exc:
+            log.error("Tray UI unavailable (%s); falling back to headless mode", exc)
+            return _run_headless(engine)
+
+        engine.start()
+        try:
+            run_tray(engine, config_path=config_path)
+        finally:
+            engine.stop()
+        return 0
     finally:
-        engine.stop()
-    return 0
+        lock.release()
 
 
 def _run_headless(engine: ScanEngine) -> int:
