@@ -27,6 +27,7 @@ def test_second_lock_is_rejected_and_release_allows_restart(tmp_path: Path):
 
 def test_lock_is_released_when_holder_process_exits(tmp_path: Path):
     path = tmp_path / "gnome-auto-scanner.lock"
+    root = Path(__file__).resolve().parents[1]
     holder = subprocess.Popen(
         [
             sys.executable,
@@ -43,8 +44,8 @@ def test_lock_is_released_when_holder_process_exits(tmp_path: Path):
         ],
         stdout=subprocess.PIPE,
         text=True,
-        cwd="/workspace",
-        env={**os.environ, "PYTHONPATH": "/workspace/src"},
+        cwd=root,
+        env={**os.environ, "PYTHONPATH": str(root / "src")},
     )
     try:
         assert holder.stdout is not None
@@ -85,7 +86,7 @@ def test_second_cli_instance_exits_cleanly(tmp_path: Path, monkeypatch):
         "XDG_STATE_HOME": str(tmp_path / "state"),
         "XDG_CACHE_HOME": str(tmp_path / "cache"),
         "HOME": str(tmp_path / "home"),
-        "PYTHONPATH": "/workspace/src",
+        "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src"),
     }
     (tmp_path / "home").mkdir()
     first = subprocess.Popen(
